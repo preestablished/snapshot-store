@@ -1,0 +1,14 @@
+{
+  "status": "passed",
+  "source_hashes_unchanged": true,
+  "tracked_index_and_worktree_unchanged": true,
+  "all_untracked_files_in_plan": true,
+  "application_context_digest_valid": true,
+  "numbered_links_valid": true,
+  "shell_blocks_syntax_valid": 12,
+  "packet_hashes_valid": true,
+  "clean_room_path_scan_passed": true,
+  "seat_ledger": "panel-ledger.json",
+  "implementation_tests": "not run; specified as future gates",
+  "actual_baseline_experiments": "experiments.md"
+}

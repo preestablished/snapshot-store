@@ -1,0 +1,110 @@
+[
+  {
+    "path": "crates/snapstore-crash/src/child.rs",
+    "sha256": "47055c96843765da02410f87c291d413ed713e903d13ea7c6b8546df44f63f40"
+  },
+  {
+    "path": "crates/snapstore-crash/src/harness.rs",
+    "sha256": "31db90d3b9bb56eb4a5ecdba93a8430773ac46dbd2bdc53ae7e8926d104cc00c"
+  },
+  {
+    "path": "crates/snapstore-crash/src/main.rs",
+    "sha256": "1b8455c690056acda5003244047081ae866a10255c0e4039a6960a6aa78fc256"
+  },
+  {
+    "path": "crates/snapstore-crash/src/lib.rs",
+    "sha256": "79768b89beae99a2001171320cb1e39ab767239e9f5a532ca13018313c646e95"
+  },
+  {
+    "path": "crates/snapstore-crash/tests/harness.rs",
+    "sha256": "ffdcd82103e9bc6ff93214056a6550b0246fbbf30c916e6fcd9e31f321d57ebb"
+  },
+  {
+    "path": "crates/snapstore-pagestore/src/ingest.rs",
+    "sha256": "d3a8b44f829b42c7bd6d6ed0d4b2caf87688632597939f1bd48d8caa34bc3202"
+  },
+  {
+    "path": "crates/snapstore-store/src/gc.rs",
+    "sha256": "e6e6a73853d7958dd849d0746c3a2d3b26f08bc81741cd78584052816e215bd7"
+  },
+  {
+    "path": "crates/snapstore-server/tests/gc_properties.rs",
+    "sha256": "512aa2f91bab2b1cde8824393dcd0eed5beeb563ff55ca51fd9e48b5952b6fbd"
+  },
+  {
+    "path": "crates/snapstore-server/tests/gc_model/mod.rs",
+    "sha256": "374927d19bbb5e835a1c42f265deadf1fb5d6ce43f3e0c0136783202d1ea7094"
+  },
+  {
+    "path": "crates/snapstore-meta/src/actor.rs",
+    "sha256": "5c7176ee059ddc46df5a1ff65ad3d52820c0f99d3bf89b9e9c5c8fa1bf3fab1d"
+  },
+  {
+    "path": "crates/snapstore-meta/src/lib.rs",
+    "sha256": "b0ee65704ff35c2b6e20af883ffb92f12c5592d072f00b55523e19add2430d17"
+  },
+  {
+    "path": "crates/snapstore-meta/src/types.rs",
+    "sha256": "112317e00c00e27506aa3780432e2c5c714ec3dcc1df7df87dc769fcb04cba16"
+  },
+  {
+    "path": "crates/snapstore-meta/src/schema.rs",
+    "sha256": "f9d3d02ad9057439ee94e91f926a306b714caf518166dc6fbc1b2d1433843f5d"
+  },
+  {
+    "path": ".github/workflows/ci.yaml",
+    "sha256": "e138773516fbac6ed1e1958329e6cefe40571443fd9a81a5edadd04796368f76"
+  },
+  {
+    "path": ".github/workflows/nightly.yaml",
+    "sha256": "b91d7047580494d17553fa2eb954d085434ce29862fb388ceaca778a0f77447f"
+  },
+  {
+    "path": "Cargo.toml",
+    "sha256": "6a77435e8a361989c4e5d653ba6bb3478ba04ffd810b3251f20b875b9f75d3fd"
+  },
+  {
+    "path": "crates/snapstore-server/Cargo.toml",
+    "sha256": "5ec9255105f95d2dca0d470dcf867f1bd7c64415ef80d0b3eff94c90294e2511"
+  },
+  {
+    "path": "crates/snapstore-store/Cargo.toml",
+    "sha256": "17f0cfe48204b435a8251d02589bcb818b1dc161cc4f06d8279e36c59d7ebe7a"
+  },
+  {
+    "path": "crates/snapstore-pagestore/Cargo.toml",
+    "sha256": "760471c7425d96a6d1c7d4e798b6a8d94714df551c219157b9506332da54b374"
+  },
+  {
+    "path": "AGENTS.md",
+    "sha256": "fe232cb4b4c81ead6829992e21f418cd75e87375b7d21b462aa5df5a093a468f"
+  },
+  {
+    "path": "CLAUDE.md",
+    "sha256": "e547941fb7c79858abd73785db1cef7765ccc5321208b039bba146023502ecd4"
+  },
+  {
+    "path": "Cargo.lock",
+    "sha256": "7d2002aacd15d5f254ab439bce1182a1d5798c97218ea1cfaa797907a1ace7bb"
+  },
+  {
+    "path": "crates/snapstore-crash/Cargo.toml",
+    "sha256": "9e912445367f237cc356e8c86e82d513a4933e85f025a3a7968462c796a225c3"
+  },
+  {
+    "path": "crates/snapstore-crash/src/fullstack.rs",
+    "sha256": "eda622b3f4b31b43ca91fb3793a213ad1575bae4e438140429b1306936177839"
+  },
+  {
+    "path": "crates/snapstore-pagestore/src/read_cache.rs",
+    "sha256": "658b3283a985b567da1483d63f79effbd4abe6b38c9b915d50ae373e54677a6a"
+  },
+  {
+    "path": "scripts/m7-evidence.sh",
+    "sha256": "a6e34f53a4449f85116a5ef8be000a55e227d5765527a472dd1d984a1ca0a271"
+  },
+  {
+    "path": "crates/snapstore-crash/src/fsck.rs",
+    "sha256": "2765f26aeb3382ee383dcc15e60e139213a0244b780a3ec4a23631036dee9dc4"
+  }
+]

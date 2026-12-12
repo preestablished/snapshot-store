@@ -1,0 +1,12 @@
+{
+  "phase": "refinement",
+  "seats": [
+    "opus",
+    "sol",
+    "grok"
+  ],
+  "timeout_seconds": 1800,
+  "execution": "background shell session yielded at 1000ms and polled; no outer hard deadline",
+  "prompt_sha256": "4d0887c2407dc6b5f3ec8824db37b5b6e03ac7bba1533055197049c0e5e27cf1",
+  "packet_bytes": 96032
+}

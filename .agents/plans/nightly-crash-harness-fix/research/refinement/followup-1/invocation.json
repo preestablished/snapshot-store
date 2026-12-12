@@ -1,0 +1,12 @@
+{
+  "phase": "focused follow-up",
+  "seats": [
+    "opus",
+    "sol",
+    "grok"
+  ],
+  "timeout_seconds": 1800,
+  "execution": "background shell session yielded at 1000ms and polled; no outer hard deadline",
+  "prompt_sha256": "b395aca121cb1b4b76cf545ce80bb5ae8d690296d9cc6243e0e9cf9e0b6e1e6d",
+  "packet_bytes": 93211
+}

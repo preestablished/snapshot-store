@@ -1,0 +1,60 @@
+{
+  "source": "ad82117b5dc65b05cdb92ed5b392b886160f034f",
+  "batch": [
+    {
+      "ops": 1,
+      "exit_code": 0,
+      "seconds": 1.0119,
+      "first_ack_seconds": 1.0006,
+      "acked_batches": 1,
+      "total_rows": 257,
+      "marker_rows": 256,
+      "touched_rows": 256,
+      "updated_node_ids": [
+        0,
+        1,
+        2
+      ],
+      "stderr": ""
+    },
+    {
+      "ops": 3,
+      "exit_code": 0,
+      "seconds": 1.1826,
+      "first_ack_seconds": 1.125,
+      "acked_batches": 3,
+      "total_rows": 257,
+      "marker_rows": 256,
+      "touched_rows": 256,
+      "updated_node_ids": [
+        0,
+        1,
+        2
+      ],
+      "stderr": ""
+    },
+    {
+      "ops": 8,
+      "exit_code": 0,
+      "seconds": 1.2395,
+      "first_ack_seconds": 1.1228,
+      "acked_batches": 8,
+      "total_rows": 257,
+      "marker_rows": 256,
+      "touched_rows": 256,
+      "updated_node_ids": [
+        0,
+        1,
+        2
+      ],
+      "stderr": ""
+    }
+  ],
+  "default_5_cycles": {
+    "exit_code": 0,
+    "seconds": 0.7872,
+    "stdout": "snapstore-crash: 5 cycles, seed=42, matrix_passes=0, ops_per_cycle=64\nDONE  cycles=5 inv_failures=0 fsck_violations=0 matrix_cycles=0 matrix_failures=0 elapsed=0.78s cycles/s=6.4 total_leaked_pages=0\n",
+    "stderr": ""
+  },
+  "note": "Unmodified baseline compiled in disposable external workspace. SQL row-count probe reproduces 256/257 but does not call the private recovery verifier. Required test-first red verifier proof remains a future implementation gate."
+}

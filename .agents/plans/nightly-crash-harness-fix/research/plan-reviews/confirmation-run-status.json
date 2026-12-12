@@ -1,0 +1,10 @@
+[
+  {
+    "slice": "oracle-lifecycle",
+    "exit_code": 0
+  },
+  {
+    "slice": "replay-gc",
+    "exit_code": 0
+  }
+]

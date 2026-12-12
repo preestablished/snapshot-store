@@ -1,0 +1,9 @@
+
+running 1 test
+test sqlite_batch_10_cycles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 1.52s
+
+   Compiling snapstore-crash v0.1.0 (<probe-workspace>/snapshot-store/crates/snapstore-crash)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.30s
+     Running tests/harness.rs (/tmp/snapshot-store-nightly-plan-target/debug/deps/harness-a10e8298b87011f9)
