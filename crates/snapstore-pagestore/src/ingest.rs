@@ -581,6 +581,16 @@ impl PageStore {
         Ok(results)
     }
 
+    /// Exercise the real ENOENT retry from a location captured before GC repointed it.
+    #[cfg(any(test, feature = "gc-test-hooks"))]
+    pub fn read_via_stale_loc_for_gc_test(
+        &self,
+        hash: &PageHash,
+        stale_loc: PageLoc,
+    ) -> Result<Option<bytes::Bytes>, StoreError> {
+        self.read_sealed_with_retry(0, hash, stale_loc)
+    }
+
     /// Internal helper: read a page from a sealed pack via the LRU handle cache,
     /// with one retry if the pack file is not found (for M7 GC repoint-then-unlink).
     fn read_sealed_with_retry(
@@ -1129,6 +1139,39 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn stale_loc_retry_propagates_missing_pack_and_pruned_index() {
+        for remove_index in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = PageStore::open(dir.path(), StoreOptions::default()).unwrap();
+            let page = [0x5a; PAGE_SIZE];
+            let outcome = store.ingest(&[&page]).unwrap().remove(0);
+            store.rotate_active().unwrap();
+            let loc = store.index.get(&outcome.hash).unwrap();
+            assert_eq!(
+                store
+                    .read_record(loc.pack, loc.offset, &outcome.hash)
+                    .unwrap()
+                    .as_ref(),
+                page
+            );
+            store.invalidate_pack_handle(loc.pack);
+            store.delete_pack(loc.pack).unwrap();
+            if remove_index {
+                assert!(store.remove_if_in_pack(&outcome.hash, loc.pack));
+            }
+            let result = store.read_via_stale_loc_for_gc_test(&outcome.hash, loc);
+            if remove_index {
+                assert!(matches!(result, Ok(None)), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result,Err(StoreError::Io(ref e)) if e.kind()==std::io::ErrorKind::NotFound),
+                    "{result:?}"
+                );
+            }
+        }
+    }
 
     fn make_unique_pages(count: usize) -> Vec<Box<[u8; PAGE_SIZE]>> {
         (0..count)

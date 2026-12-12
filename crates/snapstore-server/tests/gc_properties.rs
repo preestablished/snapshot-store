@@ -132,19 +132,13 @@ fn prop_gc_safety_r1_completeness_and_read_r2() {
         panic!("GC property suite FAILED (reproduce with GC_PROP_SEED={seed} GC_PROP_CASES={cases}): {e}");
     }
 
-    let mut retries = GC_READ_RETRIES.load(Ordering::Relaxed) - retries_before;
-    eprintln!("GC_READ_RETRIES delta for this run: {retries} (R2 repoint/unlink retry path)");
-    // Proof the R2 race was *exercised*, not just survived.  Only asserted
-    // on deep runs — the 64-case dev profile cannot hit the window
-    // reliably and must not flake.  If the generated tapes happened not to
-    // hit the microsecond-wide window organically, drive it deliberately
-    // (bounded) before asserting — the assertion is about the suite run
-    // exercising the path, not about tape luck.
+    let retries = GC_READ_RETRIES.load(Ordering::Relaxed) - retries_before;
+    eprintln!("organic retry delta for this run: {retries}");
+    // Always exercise the saved-location path on deep runs, independently of organic races.
     if cases >= 1000 {
-        if retries == 0 {
-            retries = gc_model::exercise_r2_retry(3000).expect("R2 retry exerciser failed");
-            eprintln!("GC_READ_RETRIES delta after deliberate exercise: {retries}");
-        }
+        let evidence = deep_r2_coverage();
+        assert!(evidence.retry_delta >= evidence.local_probes && evidence.local_probes >= 1);
+        let retries = evidence.retry_delta;
         assert!(
             retries > 0,
             "deep run ({cases} cases, seed {seed}) never exercised the R2 read-retry path"
@@ -152,17 +146,41 @@ fn prop_gc_safety_r1_completeness_and_read_r2() {
     }
 }
 
-/// Deterministic-in-practice proof that the R2 read-retry path
-/// (`read_sealed_with_retry`'s ENOENT re-probe) is reachable and correct:
-/// a tight-loop byte-verifying reader races repeated aggressive cycles
-/// until the retry counter moves.  This is the test that caught the
-/// original bug where the retry arm matched only `StoreError::Pack` and
-/// never the `get_or_open` ENOENT (`StoreError::Io`) — the shape the race
-/// actually produces.
+fn deep_r2_coverage() -> gc_model::R2Evidence {
+    let evidence = gc_model::exercise_r2_retry(true).expect("R2 retry exerciser failed");
+    assert!(
+        evidence.retry_delta >= evidence.local_probes && evidence.local_probes >= 1,
+        "deep R2 helper lacks local byte-verified retry evidence: {evidence:?}"
+    );
+    eprintln!(
+        "GC_READ_RETRIES delta {} local_probes={} old_packs={} (deep coverage)",
+        evidence.retry_delta, evidence.local_probes, evidence.old_packs
+    );
+    evidence
+}
+
+#[test]
+fn deep_r2_coverage_is_deterministic() {
+    let evidence = deep_r2_coverage();
+    assert!(evidence.retry_delta >= evidence.local_probes && evidence.local_probes >= 1);
+}
+
+/// A saved live location must retry after normal GC repoints and unlinks its pack.
 #[test]
 fn r2_retry_path_exercised() {
-    let retries = gc_model::exercise_r2_retry(3000).expect("R2 retry exerciser failed");
-    eprintln!("r2_retry_path_exercised: GC_READ_RETRIES delta {retries}");
+    let evidence = gc_model::exercise_r2_retry(true).expect("R2 retry exerciser failed");
+    assert!(
+        evidence.retry_delta >= evidence.local_probes && evidence.local_probes >= 1,
+        "R2 helper lacks local byte-verified retry evidence: {evidence:?}"
+    );
+    assert_eq!(evidence.gc_cycles, 1);
+    assert_eq!(evidence.relevant_hooks, 2 * evidence.old_packs as u64);
+    assert_eq!(evidence.ordinary_reads, evidence.old_packs as u64 + 1);
+    let retries = evidence.retry_delta;
+    eprintln!(
+        "GC_READ_RETRIES delta {retries} local_probes={} old_packs={} (r2_retry_path_exercised)",
+        evidence.local_probes, evidence.old_packs
+    );
     assert!(retries > 0, "R2 read-retry path was never taken");
 }
 
