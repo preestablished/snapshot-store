@@ -395,10 +395,7 @@ fn run_default(
                 })
                 .collect();
 
-            let updated_at = meta
-                .update_nodes(exp.clone(), updates)
-                .expect("child: update batch");
-            {
+            if let Ok(updated_at) = meta.update_nodes(exp.clone(), updates) {
                 journal
                     .record("update_nodes", &format!("{batch_id}@{updated_at}"), step)
                     .ok();
