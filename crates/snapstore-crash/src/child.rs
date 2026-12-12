@@ -36,6 +36,16 @@ pub enum Scenario {
     FullStack,
 }
 
+impl Scenario {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::SqliteBatch => "sqlite-batch",
+            Self::FullStack => "full-stack",
+        }
+    }
+}
+
 impl std::str::FromStr for Scenario {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {

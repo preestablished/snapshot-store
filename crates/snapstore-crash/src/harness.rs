@@ -96,7 +96,7 @@ pub struct Summary {
 
 // ── run_cycles ────────────────────────────────────────────────────────────────
 
-/// Library entry point for integration tests (avoids shell-out).
+/// Parent entry point, called by the CLI so current_exe is the child binary.
 ///
 /// Spawns the child binary (current exe), kills with SIGKILL after a random
 /// delay, then runs recovery + fsck + invariant checks.
@@ -111,6 +111,7 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
     run_cycles_with(opts, &ChildLauncher::current())
 }
 fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
+    let inherited_failpoints = std::env::var("FAILPOINTS").ok();
     let start = Instant::now();
     let mut summary = Summary::default();
     let mut rng = StdRng::seed_from_u64(opts.seed);
@@ -142,16 +143,25 @@ fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
         };
 
         for cycle in 0..opts.cycles {
-            let cycle_seed = rng.gen::<u64>();
+            let cycle_seed = next_cycle_seed(&mut rng);
             summary.total_cycles += 1;
             match fullstack::run_fullstack_cycle(&server_binary, cycle_seed) {
                 Ok(_) => {}
                 Err(e) => {
                     eprintln!(
-                        "INVARIANT FAILURE full-stack cycle {cycle}: {e}\n\
-                         repro: cargo run -p snapstore-crash -- \
-                         run --scenario full-stack --cycles 1 --seed {cycle_seed} \
-                         --matrix-passes 0"
+                        "INVARIANT FAILURE full-stack cycle {cycle}: {e}\n{}",
+                        repro_command(
+                            opts,
+                            ReplayExtent::RandomPrefix {
+                                failed_cycle: cycle
+                            },
+                            ReproContext {
+                                cycle_seed,
+                                diagnostic_failpoint: opts.failpoint.as_deref(),
+                                inherited_failpoints: inherited_failpoints.as_deref()
+                            }
+                        )
+                        .render()
                     );
                     summary.invariant_failures += 1;
                 }
@@ -169,7 +179,7 @@ fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
     // ── Random-kill cycles (library mode) ────────────────────────────────────
 
     for cycle in 0..opts.cycles {
-        let cycle_seed = rng.gen::<u64>();
+        let cycle_seed = next_cycle_seed(&mut rng);
         let result = run_one_cycle(
             launcher,
             cycle_seed,
@@ -188,9 +198,19 @@ fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
             ),
             Err(e) => {
                 eprintln!(
-                    "INVARIANT FAILURE cycle {cycle}: {e}\n\
-                     repro: cargo run -p snapstore-crash --features failpoints -- \
-                     run --cycles 1 --seed {cycle_seed} --matrix-passes 0"
+                    "INVARIANT FAILURE cycle {cycle}: {e}\n{}",
+                    repro_command(
+                        opts,
+                        ReplayExtent::RandomPrefix {
+                            failed_cycle: cycle
+                        },
+                        ReproContext {
+                            cycle_seed,
+                            diagnostic_failpoint: opts.failpoint.as_deref(),
+                            inherited_failpoints: inherited_failpoints.as_deref()
+                        }
+                    )
+                    .render()
                 );
                 summary.invariant_failures += 1;
                 if opts.scenario == crate::child::Scenario::SqliteBatch
@@ -209,9 +229,9 @@ fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
 
     #[cfg(feature = "failpoints")]
     {
-        for _pass in 0..opts.matrix_passes {
+        for pass in 0..opts.matrix_passes {
             for &fp_name in FAILPOINTS {
-                let cycle_seed = rng.gen::<u64>();
+                let cycle_seed = next_cycle_seed(&mut rng);
                 summary.matrix_cycles += 1;
                 let result = run_one_cycle(
                     launcher,
@@ -226,10 +246,17 @@ fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
                     }
                     Err(e) => {
                         eprintln!(
-                            "MATRIX FAILURE fp={fp_name}: {e}\n\
-                             repro: cargo run -p snapstore-crash --features failpoints -- \
-                             run --cycles 1 --seed {cycle_seed} --matrix-passes 0 \
-                             --failpoint {fp_name}"
+                            "MATRIX FAILURE fp={fp_name}: {e}\n{}",
+                            repro_command(
+                                opts,
+                                ReplayExtent::MatrixPrefix { failed_pass: pass },
+                                ReproContext {
+                                    cycle_seed,
+                                    diagnostic_failpoint: Some(fp_name),
+                                    inherited_failpoints: inherited_failpoints.as_deref()
+                                }
+                            )
+                            .render()
                         );
                         summary.matrix_failures += 1;
                     }
@@ -372,11 +399,10 @@ fn spawn_child(
     failpoint: Option<&str>,
     continuous: bool,
 ) -> Result<std::process::Child, String> {
-    let scenario_str = match scenario {
-        crate::child::Scenario::Default => "default",
-        crate::child::Scenario::SqliteBatch => "sqlite-batch",
-        crate::child::Scenario::FullStack => return Err("full-stack has no child workload".into()),
-    };
+    if scenario == crate::child::Scenario::FullStack {
+        return Err("full-stack has no child workload".into());
+    }
+    let scenario_str = scenario.as_str();
     let stderr =
         fs::File::create(scratch.join("child.stderr")).map_err(|e| format!("child stderr: {e}"))?;
     let mut cmd = std::process::Command::new(&launcher.program);
@@ -1700,6 +1726,385 @@ mod tests {
                 );
             }
             assert_reaped(dir.path());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayExtent {
+    RandomPrefix {
+        failed_cycle: u64,
+    },
+    #[cfg(feature = "failpoints")]
+    MatrixPrefix {
+        failed_pass: u64,
+    },
+}
+pub(crate) struct ReproContext<'a> {
+    pub(crate) cycle_seed: u64,
+    pub(crate) diagnostic_failpoint: Option<&'a str>,
+    pub(crate) inherited_failpoints: Option<&'a str>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReproArg {
+    Literal(String),
+    TempDir,
+}
+pub(crate) struct ReproCommand {
+    pub(crate) run_args: Vec<String>,
+    pub(crate) workload_args: Option<Vec<ReproArg>>,
+    prefix_env: Option<String>,
+    workload_env: Option<String>,
+    cycle_seed: u64,
+    prefix_cases: u64,
+}
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+fn cargo_args() -> Vec<String> {
+    let mut args = vec![
+        "cargo",
+        "run",
+        "-p",
+        "snapstore-crash",
+        "--no-default-features",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    if cfg!(feature = "failpoints") {
+        args.extend(["--features".into(), "failpoints".into()]);
+    }
+    args.push("--".into());
+    args
+}
+fn env_args(failpoints: Option<&str>) -> Vec<String> {
+    match failpoints {
+        Some(value) => vec!["env".into(), format!("FAILPOINTS={value}")],
+        None => vec!["env".into(), "-u".into(), "FAILPOINTS".into()],
+    }
+}
+fn render_repro_argv(args: &[ReproArg]) -> String {
+    args.iter()
+        .map(|arg| match arg {
+            ReproArg::Literal(s) => shell_quote(s),
+            ReproArg::TempDir => "\"$repro_dir\"".into(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+impl ReproCommand {
+    pub(crate) fn render(&self) -> String {
+        let prefix = env_args(self.prefix_env.as_deref())
+            .into_iter()
+            .chain(cargo_args())
+            .chain(self.run_args.clone())
+            .map(ReproArg::Literal)
+            .collect::<Vec<_>>();
+        let mut out = format!(
+            "derived cycle_seed={} prefix_cases={}\nrepro: {}",
+            self.cycle_seed,
+            self.prefix_cases,
+            render_repro_argv(&prefix)
+        );
+        if let Some(args) = &self.workload_args {
+            let leading = env_args(self.workload_env.as_deref())
+                .into_iter()
+                .chain(cargo_args())
+                .map(ReproArg::Literal)
+                .collect::<Vec<_>>();
+            out.push_str(&format!(
+                "\nworkload-only (no kill or recovery): repro_dir=$(mktemp -d) && {} {}",
+                render_repro_argv(&leading),
+                render_repro_argv(args)
+            ));
+        }
+        out
+    }
+}
+pub(crate) fn repro_command(
+    opts: &RunOptions,
+    extent: ReplayExtent,
+    context: ReproContext<'_>,
+) -> ReproCommand {
+    let (cycles, passes, cases) = match extent {
+        ReplayExtent::RandomPrefix { failed_cycle } => (failed_cycle + 1, 0, failed_cycle + 1),
+        #[cfg(feature = "failpoints")]
+        ReplayExtent::MatrixPrefix { failed_pass } => (
+            opts.cycles,
+            failed_pass + 1,
+            opts.cycles + (failed_pass + 1) * FAILPOINTS.len() as u64,
+        ),
+    };
+    let mut run_args = vec![
+        "run".into(),
+        "--scenario".into(),
+        opts.scenario.as_str().into(),
+        "--cycles".into(),
+        cycles.to_string(),
+        "--seed".into(),
+        opts.seed.to_string(),
+        "--matrix-passes".into(),
+        passes.to_string(),
+        "--ops-per-cycle".into(),
+        opts.ops_per_cycle.to_string(),
+    ];
+    if let Some(fp) = &opts.failpoint {
+        run_args.extend(["--failpoint".into(), fp.clone()]);
+    }
+    let workload_args = if opts.scenario == crate::child::Scenario::FullStack {
+        None
+    } else {
+        let mut args = vec![
+            ReproArg::Literal("child".into()),
+            ReproArg::Literal("--dir".into()),
+            ReproArg::TempDir,
+        ];
+        args.extend(
+            [
+                "--scenario".into(),
+                opts.scenario.as_str().into(),
+                "--seed".into(),
+                context.cycle_seed.to_string(),
+                "--ops".into(),
+                opts.ops_per_cycle.to_string(),
+            ]
+            .into_iter()
+            .map(ReproArg::Literal),
+        );
+        if context
+            .diagnostic_failpoint
+            .is_some_and(|fp| fp.starts_with("gc-"))
+        {
+            args.push(ReproArg::Literal("--force-gc".into()));
+        }
+        Some(args)
+    };
+    ReproCommand {
+        run_args,
+        workload_args,
+        prefix_env: context.inherited_failpoints.map(str::to_owned),
+        workload_env: context
+            .diagnostic_failpoint
+            .map(|fp| format!("{fp}=panic"))
+            .or_else(|| context.inherited_failpoints.map(str::to_owned)),
+        cycle_seed: context.cycle_seed,
+        prefix_cases: cases,
+    }
+}
+fn next_cycle_seed(rng: &mut StdRng) -> u64 {
+    rng.gen::<u64>()
+}
+
+#[cfg(test)]
+mod repro_tests {
+    use super::*;
+    use crate::child::Scenario;
+
+    #[test]
+    fn repro_command_names_scenario_and_preserves_parameters() {
+        for scenario in [
+            Scenario::Default,
+            Scenario::SqliteBatch,
+            Scenario::FullStack,
+        ] {
+            for failpoint in [None, Some("pack-append".to_owned())] {
+                let opts = RunOptions {
+                    cycles: 8,
+                    seed: 77777,
+                    ops_per_cycle: 13,
+                    scenario,
+                    failpoint,
+                    ..RunOptions::default()
+                };
+                let command = repro_command(
+                    &opts,
+                    ReplayExtent::RandomPrefix { failed_cycle: 2 },
+                    ReproContext {
+                        cycle_seed: 9337540581964477867,
+                        diagnostic_failpoint: opts.failpoint.as_deref(),
+                        inherited_failpoints: None,
+                    },
+                );
+                assert_eq!(
+                    &command.run_args[..11],
+                    [
+                        "run",
+                        "--scenario",
+                        scenario.as_str(),
+                        "--cycles",
+                        "3",
+                        "--seed",
+                        "77777",
+                        "--matrix-passes",
+                        "0",
+                        "--ops-per-cycle",
+                        "13"
+                    ]
+                    .as_slice()
+                );
+                assert_eq!(command.prefix_cases, 3);
+                assert_eq!(
+                    command.workload_args.is_none(),
+                    scenario == Scenario::FullStack
+                );
+                let rendered = command.render();
+                assert!(rendered.contains("'--no-default-features'"));
+                assert_eq!(
+                    rendered.contains("'--features' 'failpoints'"),
+                    cfg!(feature = "failpoints")
+                );
+                assert!(rendered.contains("'env' '-u' 'FAILPOINTS'"));
+                if let Some(fp) = &opts.failpoint {
+                    assert_eq!(&command.run_args[11..], ["--failpoint", fp.as_str()]);
+                }
+            }
+        }
+        #[cfg(feature = "failpoints")]
+        {
+            let opts = RunOptions {
+                cycles: 3,
+                failpoint: Some("pack-append".into()),
+                ..RunOptions::default()
+            };
+            let command = repro_command(
+                &opts,
+                ReplayExtent::MatrixPrefix { failed_pass: 1 },
+                ReproContext {
+                    cycle_seed: 7,
+                    diagnostic_failpoint: Some("gc-pack-unlink"),
+                    inherited_failpoints: Some("other=return"),
+                },
+            );
+            assert_eq!(command.prefix_cases, 3 + 2 * FAILPOINTS.len() as u64);
+            assert_eq!(&command.run_args[7..9], ["--matrix-passes", "2"]);
+            assert_eq!(&command.run_args[11..], ["--failpoint", "pack-append"]);
+            assert_eq!(
+                command.workload_env.as_deref(),
+                Some("gc-pack-unlink=panic")
+            );
+            assert!(command
+                .workload_args
+                .unwrap()
+                .contains(&ReproArg::Literal("--force-gc".into())));
+        }
+    }
+
+    #[test]
+    fn repro_prefix_preserves_failing_cycle_seed() {
+        // Literal draws saved by the pristine baseline probe, before refactoring.
+        let mut rng = StdRng::seed_from_u64(77777);
+        for (seed, library_ms, fullstack_ms) in [
+            (15268172766211174335, 83, 472),
+            (15529742790764224782, 86, 217),
+            (9337540581964477867, 169, 365),
+        ] {
+            assert_eq!(next_cycle_seed(&mut rng), seed);
+            assert_eq!(kill_delay_ms(seed), library_ms);
+            assert_eq!(
+                StdRng::seed_from_u64(seed).gen_range(10u64..500),
+                fullstack_ms
+            );
+        }
+        #[cfg(feature = "failpoints")]
+        {
+            // Three random cycles + first matrix pass; draw 18 is next pass's first case.
+            for _ in 0..FAILPOINTS.len() {
+                next_cycle_seed(&mut rng);
+            }
+            let seed = next_cycle_seed(&mut rng);
+            assert_eq!(seed, 11862373555888637430);
+            assert_eq!(kill_delay_ms(seed), 22);
+            assert_eq!(StdRng::seed_from_u64(seed).gen_range(10u64..500), 434);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repro_shell_roundtrip_preserves_literals_and_real_tempdir() {
+        let unusual = "name with ' apostrophe $(printf INJECTED)";
+        let args = ["", unusual, "two words", "$HOME"];
+        let rendered = render_repro_argv(
+            &args
+                .iter()
+                .map(|v| ReproArg::Literal((*v).into()))
+                .collect::<Vec<_>>(),
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\0' {rendered}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let decoded: Vec<_> = output
+            .stdout
+            .split(|b| *b == 0)
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .collect();
+        assert_eq!(&decoded[..args.len()], args);
+        for (fp, inherited) in [
+            (None, None),
+            (None, Some(unusual)),
+            (Some(unusual), Some("ignored")),
+            (Some("gc-pack-unlink"), None),
+        ] {
+            let opts = RunOptions {
+                scenario: Scenario::SqliteBatch,
+                ops_per_cycle: 17,
+                ..RunOptions::default()
+            };
+            let command = repro_command(
+                &opts,
+                ReplayExtent::RandomPrefix { failed_cycle: 0 },
+                ReproContext {
+                    cycle_seed: 15268172766211174335,
+                    diagnostic_failpoint: fp,
+                    inherited_failpoints: inherited,
+                },
+            );
+            let rendered = command.render();
+            let workload = rendered
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("workload-only (no kill or recovery): ")
+                .unwrap();
+            // Replace only the executable with an argv/environment capture; retain env and mktemp.
+            let capture = format!(
+                "'/bin/sh' '-c' {} 'capture'",
+                shell_quote("printf '%s\\0' \"${FAILPOINTS-unset}\" \"$@\"")
+            );
+            let script = workload.replacen("'cargo'", &capture, 1);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let fields: Vec<_> = output
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|b| !b.is_empty())
+                .map(|b| String::from_utf8(b.to_vec()).unwrap())
+                .collect();
+            let expected_env = fp
+                .map(|v| format!("{v}=panic"))
+                .or_else(|| inherited.map(str::to_owned))
+                .unwrap_or("unset".into());
+            assert_eq!(fields[0], expected_env);
+            let dir_index = fields.iter().position(|v| v == "--dir").unwrap() + 1;
+            let dir = PathBuf::from(&fields[dir_index]);
+            assert!(dir.is_dir());
+            assert_ne!(fields[dir_index], "$repro_dir");
+            fs::remove_dir(&dir).unwrap();
+            assert_eq!(
+                fields.contains(&"--force-gc".into()),
+                fp.is_some_and(|v| v.starts_with("gc-"))
+            );
+            assert!(!fields.contains(&"--until-killed".into()));
+            assert!(!fields.contains(&"--parent-pid".into()));
         }
     }
 }

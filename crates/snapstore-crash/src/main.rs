@@ -247,3 +247,115 @@ fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod repro_tests {
+    use super::*;
+    use crate::harness::{repro_command, ReplayExtent, ReproArg, ReproContext};
+
+    #[test]
+    fn repro_commands_parse_with_actual_cli() {
+        for scenario in [
+            child::Scenario::Default,
+            child::Scenario::SqliteBatch,
+            child::Scenario::FullStack,
+        ] {
+            for fp in [None, Some("pack-append".to_owned())] {
+                let opts = harness::RunOptions {
+                    cycles: 3,
+                    seed: 77777,
+                    ops_per_cycle: 17,
+                    scenario,
+                    failpoint: fp.clone(),
+                    ..harness::RunOptions::default()
+                };
+                let mut extents = vec![(
+                    ReplayExtent::RandomPrefix { failed_cycle: 2 },
+                    3,
+                    0,
+                    None,
+                    2,
+                    9337540581964477867u64,
+                )];
+                #[cfg(feature = "failpoints")]
+                extents.push((
+                    ReplayExtent::MatrixPrefix { failed_pass: 0 },
+                    3,
+                    1,
+                    Some("gc-reap-txn"),
+                    3 + harness::FAILPOINTS.len() - 1,
+                    8776415451867717860u64,
+                ));
+                for (extent, expected_cycles, expected_passes, diagnostic, draw, expected_seed) in
+                    extents.drain(..)
+                {
+                    let command = repro_command(
+                        &opts,
+                        extent,
+                        ReproContext {
+                            cycle_seed: expected_seed,
+                            diagnostic_failpoint: diagnostic.or(fp.as_deref()),
+                            inherited_failpoints: None,
+                        },
+                    );
+                    let cli = Cli::try_parse_from(
+                        std::iter::once("snapstore-crash".to_owned()).chain(command.run_args),
+                    )
+                    .unwrap();
+                    let Cmd::Run {
+                        cycles,
+                        seed,
+                        matrix_passes,
+                        ops_per_cycle,
+                        scenario: actual_scenario,
+                        failpoint,
+                    } = cli.command
+                    else {
+                        panic!("expected run");
+                    };
+                    assert_eq!(
+                        (cycles, seed, matrix_passes, ops_per_cycle),
+                        (expected_cycles, 77777, expected_passes, 17)
+                    );
+                    assert_eq!(actual_scenario, scenario.as_str());
+                    assert_eq!(failpoint, fp);
+                    use rand::{Rng, SeedableRng};
+                    let mut replay = rand::rngs::StdRng::seed_from_u64(seed);
+                    let reached = (0..=draw).map(|_| replay.gen::<u64>()).last().unwrap();
+                    assert_eq!(reached, expected_seed);
+                    if let Some(args) = command.workload_args {
+                        let dir = tempfile::TempDir::new().unwrap();
+                        let argv = std::iter::once("snapstore-crash".to_owned()).chain(
+                            args.into_iter().map(|a| match a {
+                                ReproArg::Literal(s) => s,
+                                ReproArg::TempDir => dir.path().to_str().unwrap().to_owned(),
+                            }),
+                        );
+                        let cli = Cli::try_parse_from(argv).unwrap();
+                        let Cmd::Child {
+                            dir: actual_dir,
+                            seed,
+                            ops,
+                            scenario: actual_scenario,
+                            force_gc,
+                            until_killed,
+                            parent_pid,
+                        } = cli.command
+                        else {
+                            panic!("expected child");
+                        };
+                        assert_eq!(actual_dir, dir.path());
+                        assert_eq!(seed, expected_seed);
+                        assert_eq!(ops, 17);
+                        assert_eq!(actual_scenario, scenario.as_str());
+                        assert_eq!(force_gc, diagnostic.is_some_and(|v| v.starts_with("gc-")));
+                        assert!(!until_killed);
+                        assert_eq!(parent_pid, None);
+                    } else {
+                        assert_eq!(scenario, child::Scenario::FullStack);
+                    }
+                }
+            }
+        }
+    }
+}
