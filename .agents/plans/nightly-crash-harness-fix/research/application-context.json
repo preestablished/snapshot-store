@@ -1,9 +1,0 @@
-{
-  "application_context": {
-    "has_active_users": false,
-    "backward_compatibility_required": false,
-    "feature_flags": "not-applicable",
-    "confirmation_digest": "858e5dd77659cb2344e56dda4f113f6fdcc444d025b52a8230f60c0612cb0751",
-    "confirmed_at": "2026-12-12T05:25:23Z"
-  }
-}

@@ -65,7 +65,7 @@ Packages 01–03 share crash-harness files and run serially. Package 04 is conce
 When commits are authorized in the implementation session, use:
 
 ```sh
-git -c user.name="Matt Spurlin" -c user.email=mattsp1290@gmail.com commit -m '<package-specific message>'
+git -c user.name="<operator name>" -c user.email=<operator email> commit -m '<package-specific message>'
 ```
 
 Use explicit staged paths and inspect the staged diff; do not change Git configuration. Keep the red experiment as evidence, not a committed failing checkpoint. No commits or pushes occur during planning. The later authorized implementation/gauntlet session commits and pushes the feature branch, preserving the explicit no-PR/Matt-opens-PR boundary. Do not run bn mutations or hub sync under the generic completion boilerplate.

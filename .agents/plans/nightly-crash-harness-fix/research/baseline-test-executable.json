@@ -1,6 +1,0 @@
-{
-  "exit_code": 101,
-  "stdout": "",
-  "stderr": "error: Unrecognized option: 'dir'\n",
-  "note": "Invoked baseline integration-test executable with the same child arguments used by spawn_child; no source change and no scratch database created."
-}

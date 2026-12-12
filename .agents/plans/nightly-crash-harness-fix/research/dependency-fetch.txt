@@ -1,2 +1,0 @@
-From github.com:preestablished/control-plane
- * branch            ca9ee9048d7fca8eec5fe512011b011128e2b0c3 -> FETCH_HEAD

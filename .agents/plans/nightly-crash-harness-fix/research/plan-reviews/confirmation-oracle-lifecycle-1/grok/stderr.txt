@@ -1,2 +1,0 @@
-grok: still waiting for Grok's background service to start (5s)
-warning: This session's replaced system prompt does not apply to grok-4.7 on Cursor-managed inference, which puts its own system instructions first; to use it, pick another model, configure a custom model endpoint, or unset CURSOR_API_KEY, run `grok logout`, set XAI_API_KEY and relaunch

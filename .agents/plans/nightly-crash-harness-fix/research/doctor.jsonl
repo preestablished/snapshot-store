@@ -1,3 +1,0 @@
-{"seat": "opus", "status": "ready", "cli": "<home>/.local/bin/claude", "requested_model": "opus"}
-{"seat": "sol", "status": "ready", "cli": "<home>/.local/bin/codex", "requested_model": "gpt-6.1-sol"}
-{"seat": "grok", "status": "ready", "cli": "<home>/.local/bin/grok", "requested_model": "grok-4.7"}

@@ -1,3 +1,0 @@
-# Cargo binary environment-variable verification
-
-The installed Cargo reference (environment-variables.html, environment variables Cargo sets for crates) says that CARGO_BIN_EXE_<name> uses the binary target name exactly as-is and gives CARGO_BIN_EXE_my-program as its example. The repository manifest crates/snapstore-crash/Cargo.toml:7-9 names snapstore-crash. Therefore env!("CARGO_BIN_EXE_snapstore-crash") is correct; underscore normalization applies to Rust crate identifiers, not this environment-variable name. No build or source edit was needed to verify this. crates/snapstore-crash/Cargo.toml:62-63 also already has tempfile as a dev dependency. This disproves two claims in the oracle/lifecycle Grok confirmation response.
