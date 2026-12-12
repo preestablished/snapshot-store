@@ -56,6 +56,12 @@ enum Cmd {
         /// op budget). `Default` scenario only.
         #[arg(long, default_value_t = false)]
         force_gc: bool,
+        /// Continue SQLite batches until the parent kills this process.
+        #[arg(long, default_value_t = false)]
+        until_killed: bool,
+        /// Expected supervising process (required in continuous mode).
+        #[arg(long)]
+        parent_pid: Option<u32>,
     },
     /// Parent: spawn + kill children, recover, check invariants.
     Run {
@@ -124,12 +130,14 @@ fn main() {
             ops,
             scenario,
             force_gc,
+            until_killed,
+            parent_pid,
         } => {
             let sc: child::Scenario = scenario.parse().unwrap_or_else(|e| {
                 eprintln!("bad scenario: {e}");
                 std::process::exit(1);
             });
-            child::run_child(&dir, seed, ops, sc, force_gc);
+            child::run_child(&dir, seed, ops, sc, force_gc, until_killed, parent_pid);
         }
 
         // ── run ──────────────────────────────────────────────────────────────
@@ -165,7 +173,9 @@ fn main() {
             println!(
                 "DONE  cycles={} inv_failures={} fsck_violations={} \
                  matrix_cycles={} matrix_failures={} \
-                 elapsed={:.2}s cycles/s={:.1} total_leaked_pages={}",
+                 elapsed={:.2}s cycles/s={:.1} total_leaked_pages={} \
+                 sqlite_ready_cycles={} sqlite_killed_after_ack={} sqlite_post_ready_acks={} \
+                 default_killed_cycles={} default_completed_before_kill={} default_unexpected_exits={}",
                 summary.total_cycles,
                 summary.invariant_failures,
                 summary.fsck_violations,
@@ -174,6 +184,12 @@ fn main() {
                 summary.elapsed_secs,
                 summary.cycles_per_sec,
                 summary.total_leaked_pages,
+                summary.sqlite_ready_cycles,
+                summary.sqlite_killed_after_ack,
+                summary.sqlite_post_ready_acks,
+                summary.default_killed_cycles,
+                summary.default_completed_before_kill,
+                summary.default_unexpected_exits,
             );
 
             let failed =

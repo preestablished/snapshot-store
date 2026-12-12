@@ -86,6 +86,12 @@ pub struct Summary {
     /// asserted after recovery; instead the next cycle must reclaim
     /// whatever was leaked). Evidence-table material, not a pass/fail gate.
     pub total_leaked_pages: u64,
+    pub sqlite_ready_cycles: u64,
+    pub sqlite_killed_after_ack: u64,
+    pub sqlite_post_ready_acks: u64,
+    pub default_killed_cycles: u64,
+    pub default_completed_before_kill: u64,
+    pub default_unexpected_exits: u64,
 }
 
 // ── run_cycles ────────────────────────────────────────────────────────────────
@@ -102,6 +108,9 @@ pub struct Summary {
 /// silently skipped.  `--matrix-passes > 0` with `--scenario full-stack` emits
 /// a single informational note.
 pub fn run_cycles(opts: &RunOptions) -> Summary {
+    run_cycles_with(opts, &ChildLauncher::current())
+}
+fn run_cycles_with(opts: &RunOptions, launcher: &ChildLauncher) -> Summary {
     let start = Instant::now();
     let mut summary = Summary::default();
     let mut rng = StdRng::seed_from_u64(opts.seed);
@@ -162,6 +171,7 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
     for cycle in 0..opts.cycles {
         let cycle_seed = rng.gen::<u64>();
         let result = run_one_cycle(
+            launcher,
             cycle_seed,
             opts.ops_per_cycle,
             opts.scenario,
@@ -170,9 +180,12 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
         summary.total_cycles += 1;
 
         match result {
-            Ok(leaked) => {
-                summary.total_leaked_pages += leaked;
-            }
+            Ok(outcome) => record_outcome(
+                &mut summary,
+                outcome,
+                opts.scenario,
+                opts.failpoint.as_deref(),
+            ),
             Err(e) => {
                 eprintln!(
                     "INVARIANT FAILURE cycle {cycle}: {e}\n\
@@ -180,6 +193,14 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
                      run --cycles 1 --seed {cycle_seed} --matrix-passes 0"
                 );
                 summary.invariant_failures += 1;
+                if opts.scenario == crate::child::Scenario::SqliteBatch
+                    && opts.failpoint.is_none()
+                    && matches!(e, CycleError::ChildLifecycle(_))
+                {
+                    summary.elapsed_secs = start.elapsed().as_secs_f64();
+                    summary.cycles_per_sec = summary.total_cycles as f64 / summary.elapsed_secs;
+                    return summary;
+                }
             }
         }
     }
@@ -192,11 +213,16 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
             for &fp_name in FAILPOINTS {
                 let cycle_seed = rng.gen::<u64>();
                 summary.matrix_cycles += 1;
-                let result =
-                    run_one_cycle(cycle_seed, opts.ops_per_cycle, opts.scenario, Some(fp_name));
+                let result = run_one_cycle(
+                    launcher,
+                    cycle_seed,
+                    opts.ops_per_cycle,
+                    opts.scenario,
+                    Some(fp_name),
+                );
                 match result {
-                    Ok(leaked) => {
-                        summary.total_leaked_pages += leaked;
+                    Ok(outcome) => {
+                        record_outcome(&mut summary, outcome, opts.scenario, Some(fp_name))
                     }
                     Err(e) => {
                         eprintln!(
@@ -232,55 +258,130 @@ pub fn run_cycles(opts: &RunOptions) -> Summary {
 
 // ── One cycle ─────────────────────────────────────────────────────────────────
 
-fn run_one_cycle(
-    cycle_seed: u64,
-    ops: u64,
-    scenario: crate::child::Scenario,
-    failpoint: Option<&str>,
-) -> Result<u64, String> {
-    let scratch = tempfile::TempDir::new().map_err(|e| e.to_string())?;
-    let scratch_path = scratch.path().to_path_buf();
-
-    // Spawn child.
-    let child_pid = spawn_child(&scratch_path, cycle_seed, ops, scenario, failpoint)?;
-
-    // Kill after a random delay (a few ms .. a few hundred ms).
-    let mut rng = StdRng::seed_from_u64(cycle_seed ^ 0xdeadbeef);
-    let kill_delay_ms = rng.gen_range(2u64..250);
-    std::thread::sleep(Duration::from_millis(kill_delay_ms));
-
-    kill_child(child_pid);
-
-    // Recover and verify.
-    recover_and_verify(&scratch_path, cycle_seed)
+// The spawning thread retains sole ownership until wait, including unwinding.
+struct ChildGuard {
+    child: std::process::Child,
+    status: Option<std::process::ExitStatus>,
+}
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            status: None,
+        }
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?;
+        }
+        Ok(self.status)
+    }
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        let status = self.child.wait()?;
+        self.status = Some(status);
+        Ok(status)
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.wait();
+        }
+    }
 }
 
-// ── Child process spawning ────────────────────────────────────────────────────
+struct ChildLauncher {
+    program: PathBuf,
+    prefix_args: Vec<std::ffi::OsString>,
+    ready_timeout: Duration,
+}
+impl ChildLauncher {
+    fn current() -> Self {
+        Self {
+            program: std::env::current_exe().expect("current_exe"),
+            prefix_args: Vec::new(),
+            ready_timeout: Duration::from_secs(30),
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum CycleError {
+    ChildLifecycle(String),
+    Verification(String),
+}
+impl std::fmt::Display for CycleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChildLifecycle(s) => write!(f, "child lifecycle: {s}"),
+            Self::Verification(s) => write!(f, "verification: {s}"),
+        }
+    }
+}
+struct CycleOutcome {
+    leaked_pages: u64,
+    batch_acks: u64,
+    ready: bool,
+    status: std::process::ExitStatus,
+    default_unexpected: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum CycleEvent {
+    ReadyObserved,
+    DelayStarted,
+    KillRequested,
+    Waited(std::process::ExitStatus),
+}
 
-fn current_exe() -> PathBuf {
-    std::env::current_exe().expect("current_exe")
+fn kill_delay_ms(cycle_seed: u64) -> u64 {
+    StdRng::seed_from_u64(cycle_seed ^ 0xdeadbeef).gen_range(2u64..250)
+}
+fn killed(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(libc::SIGKILL)
+}
+fn wait_for_ready(child: &mut ChildGuard, path: &Path, deadline: Instant) -> Result<(), String> {
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("readiness status: {e}"))?
+        {
+            return Err(format!("exited before ready: {status}"));
+        }
+        match fs::metadata(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("ready metadata: {e}")),
+        }
+        if Instant::now() >= deadline {
+            return Err("readiness timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
 }
 
 fn spawn_child(
+    launcher: &ChildLauncher,
     scratch: &Path,
     seed: u64,
     ops: u64,
     scenario: crate::child::Scenario,
     failpoint: Option<&str>,
-) -> Result<u32, String> {
-    let exe = current_exe();
+    continuous: bool,
+) -> Result<std::process::Child, String> {
     let scenario_str = match scenario {
         crate::child::Scenario::Default => "default",
         crate::child::Scenario::SqliteBatch => "sqlite-batch",
-        // FullStack does not use a child workload process; this branch should
-        // never be reached (run_cycles returns early for FullStack).
-        crate::child::Scenario::FullStack => {
-            return Err("spawn_child called for FullStack scenario (should not happen)".into());
-        }
+        crate::child::Scenario::FullStack => return Err("full-stack has no child workload".into()),
     };
-
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("child")
+    let stderr =
+        fs::File::create(scratch.join("child.stderr")).map_err(|e| format!("child stderr: {e}"))?;
+    let mut cmd = std::process::Command::new(&launcher.program);
+    cmd.args(&launcher.prefix_args)
+        .arg("child")
         .arg("--dir")
         .arg(scratch)
         .arg("--seed")
@@ -289,36 +390,186 @@ fn spawn_child(
         .arg(ops.to_string())
         .arg("--scenario")
         .arg(scenario_str)
-        // Redirect child stdout/stderr so they don't pollute test output.
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
+        .stderr(stderr);
+    if continuous {
+        cmd.arg("--until-killed")
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string());
+    }
     if let Some(fp) = failpoint {
         cmd.env("FAILPOINTS", format!("{fp}=panic"));
-        // A `gc-*` failpoint needs the child to actually reach a GC cycle
-        // within its op budget — force gc ops early and repeatedly (05 §2).
         if fp.starts_with("gc-") {
             cmd.arg("--force-gc");
         }
     }
-
-    let child = cmd.spawn().map_err(|e| format!("spawn child: {e}"))?;
-    Ok(child.id())
+    cmd.spawn().map_err(|e| format!("spawn child: {e}"))
 }
 
-#[cfg(target_os = "linux")]
-fn kill_child(pid: u32) {
-    use nix::sys::signal::{kill, Signal};
-    use nix::unistd::Pid;
-    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
-    // Reap so the zombie is cleaned up.
-    let _ = nix::sys::wait::waitpid(Pid::from_raw(pid as i32), None);
+fn run_one_cycle(
+    launcher: &ChildLauncher,
+    cycle_seed: u64,
+    ops: u64,
+    scenario: crate::child::Scenario,
+    failpoint: Option<&str>,
+) -> Result<CycleOutcome, CycleError> {
+    run_one_cycle_with(launcher, cycle_seed, ops, scenario, failpoint, &mut |_| {})
 }
 
-#[cfg(not(target_os = "linux"))]
-fn kill_child(pid: u32) {
-    // Best-effort on non-Linux.
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+fn run_one_cycle_with(
+    launcher: &ChildLauncher,
+    cycle_seed: u64,
+    ops: u64,
+    scenario: crate::child::Scenario,
+    failpoint: Option<&str>,
+    events: &mut dyn FnMut(CycleEvent),
+) -> Result<CycleOutcome, CycleError> {
+    use crate::child::{Scenario, READY_FILE};
+    let scratch =
+        tempfile::TempDir::new().map_err(|e| CycleError::ChildLifecycle(e.to_string()))?;
+    let started = Instant::now();
+    let continuous = scenario == Scenario::SqliteBatch && failpoint.is_none();
+    let child = spawn_child(
+        launcher,
+        scratch.path(),
+        cycle_seed,
+        ops,
+        scenario,
+        failpoint,
+        continuous,
+    )
+    .map_err(CycleError::ChildLifecycle)?;
+    let mut child = ChildGuard::new(child); // declared after scratch: reap before directory deletion
+    let lifecycle = (|| -> Result<(std::process::ExitStatus, bool), String> {
+        if continuous {
+            wait_for_ready(
+                &mut child,
+                &scratch.path().join(READY_FILE),
+                Instant::now() + launcher.ready_timeout,
+            )?;
+            events(CycleEvent::ReadyObserved);
+        }
+        events(CycleEvent::DelayStarted);
+        let delay_ms = kill_delay_ms(cycle_seed);
+        eprintln!("cycle_seed={cycle_seed} delay_ms={delay_ms}");
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let mut intentional_kill = false;
+        match child
+            .try_wait()
+            .map_err(|e| format!("pre-kill status: {e}"))?
+        {
+            Some(status) if continuous => return Err(format!("exited before kill: {status}")),
+            Some(_) => {}
+            None => {
+                events(CycleEvent::KillRequested);
+                let kill_result = child.child.kill();
+                let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+                events(CycleEvent::Waited(status));
+                intentional_kill = kill_result.is_ok() && killed(status);
+                if continuous && !intentional_kill {
+                    return Err(format!("kill result={kill_result:?} wait status={status}"));
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+        Ok((status, intentional_kill))
+    })();
+    // All outcomes are reaped before any recovery or diagnostic file read.
+    if child.status.is_none() {
+        let _ = child.child.kill();
+    }
+    let reaped = child.wait();
+    let stderr = fs::read(scratch.path().join("child.stderr")).unwrap_or_default();
+    let evidence = |phase: &str| {
+        let tail = &stderr[stderr.len().saturating_sub(4096)..];
+        format!("scenario={scenario:?} cycle_seed={cycle_seed} phase={phase} waited={:?} status={reaped:?} stderr_tail={}",started.elapsed(),String::from_utf8_lossy(tail))
+    };
+    let (status, intentional_kill) = match lifecycle {
+        Ok(outcome) => outcome,
+        Err(e) if continuous => {
+            return Err(CycleError::ChildLifecycle(format!(
+                "{e}; {}",
+                evidence("continuous")
+            )))
+        }
+        Err(e) => {
+            // Finite outcomes must still recover, even after lifecycle errors.
+            let recovery = recover_and_verify(scratch.path(), cycle_seed);
+            return Err(CycleError::ChildLifecycle(format!(
+                "{e}; {}; recovery={recovery:?}",
+                evidence("finite")
+            )));
+        }
+    };
+    let batch_acks = if continuous {
+        let acks = read_batch_acks(scratch.path()).map_err(|e| {
+            CycleError::ChildLifecycle(format!("batch journal: {e}; {}", evidence("ack")))
+        })?;
+        if acks.is_empty() {
+            return Err(CycleError::ChildLifecycle(format!(
+                "no valid batch acknowledgments; {}",
+                evidence("ack")
+            )));
+        }
+        acks.len() as u64
+    } else {
+        0
+    };
+    let named_panic = failpoint.is_some_and(|fp| {
+        status.code() == Some(101)
+            && String::from_utf8_lossy(&stderr).contains(&format!("failpoint {fp} panic"))
+    });
+    let unexpected = !status.success() && !intentional_kill && !named_panic;
+    let report_only = scenario == Scenario::Default && failpoint.is_none();
+    if unexpected {
+        eprintln!("unexpected finite exit: {}", evidence("finite"));
+    }
+    let recovery = recover_and_verify(scratch.path(), cycle_seed);
+    if unexpected && !report_only {
+        return Err(CycleError::ChildLifecycle(format!(
+            "unexpected finite exit; {}; recovery={recovery:?}",
+            evidence("finite")
+        )));
+    }
+    let leaked_pages = recovery.map_err(|e| {
+        CycleError::Verification(if unexpected {
+            format!("{e}; unexpected finite exit; {}", evidence("finite"))
+        } else {
+            e
+        })
+    })?;
+    Ok(CycleOutcome {
+        leaked_pages,
+        batch_acks,
+        ready: continuous,
+        status,
+        default_unexpected: unexpected && report_only,
+    })
+}
+
+fn record_outcome(
+    summary: &mut Summary,
+    outcome: CycleOutcome,
+    scenario: crate::child::Scenario,
+    failpoint: Option<&str>,
+) {
+    summary.total_leaked_pages += outcome.leaked_pages;
+    if outcome.ready {
+        summary.sqlite_ready_cycles += 1;
+        if killed(outcome.status) && outcome.batch_acks > 0 {
+            summary.sqlite_killed_after_ack += 1;
+        }
+        summary.sqlite_post_ready_acks += outcome.batch_acks.saturating_sub(1);
+    }
+    if scenario == crate::child::Scenario::Default && failpoint.is_none() {
+        if outcome.default_unexpected {
+            summary.default_unexpected_exits += 1;
+        } else if killed(outcome.status) {
+            summary.default_killed_cycles += 1;
+        } else if outcome.status.success() {
+            summary.default_completed_before_kill += 1;
+        }
+    }
 }
 
 // ── Recovery step ─────────────────────────────────────────────────────────────
@@ -914,7 +1165,10 @@ mod tests {
             3,
             crate::child::Scenario::SqliteBatch,
             false,
+            false,
+            None,
         );
+        assert!(dir.path().join(READY_FILE).exists());
         let acks = read_batch_acks(dir.path()).unwrap();
         assert_eq!(acks.len(), 3);
         assert_eq!(acks.iter().map(|a| a.step).collect::<Vec<_>>(), [0, 1, 2]);
@@ -1171,5 +1425,281 @@ mod tests {
         assert_eq!(legacy[0].rest, "reaped=a:1");
         assert_eq!(legacy[1].op, "create_node");
         assert!(read_batch_acks(dir.path()).unwrap().is_empty());
+    }
+    #[cfg(unix)]
+    fn fake_launcher(control: &Path, body: &str) -> ChildLauncher {
+        let script=format!("control=$1; shift; while [ \"$1\" != --dir ]; do shift; done; d=$2; echo $$ > \"$control/pid\"; echo $$ >> \"$control/spawns\"; {body}");
+        ChildLauncher {
+            program: "/bin/sh".into(),
+            prefix_args: vec![
+                "-c".into(),
+                script.into(),
+                "fake".into(),
+                control.as_os_str().to_owned(),
+            ],
+            ready_timeout: Duration::from_millis(150),
+        }
+    }
+    #[cfg(unix)]
+    fn assert_reaped(control: &Path) {
+        let pid = fs::read_to_string(control.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+    }
+    #[test]
+    fn readiness_baseline_delays_unchanged() {
+        for (seed, delay) in [
+            (15268172766211174335, 83),
+            (15529742790764224782, 86),
+            (9337540581964477867, 169),
+            (9713269763989775522, 211),
+        ] {
+            assert_eq!(kill_delay_ms(seed), delay);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn readiness_failures_reap_child() {
+        for (body,expected) in [
+            ("echo early-exit >&2; exit 7","exited before ready"),
+            ("exec sleep 30","readiness timeout"),
+            ("ln -s child.ready \"$d/child.ready\"; exec sleep 30","ready metadata"),
+            ("touch \"$d/child.ready\"; exec sleep 30","batch journal"),
+            ("touch \"$d/child.ready\" \"$d/oracle.journal\"; exec sleep 30","no valid batch acknowledgments"),
+            ("touch \"$d/child.ready\"; mkdir \"$d/oracle.journal\"; exec sleep 30","batch journal"),
+            ("printf 'batch_update\\t1@2\\t0' > \"$d/oracle.journal\"; touch \"$d/child.ready\"; exec sleep 30","no valid batch acknowledgments"),
+        ] {
+            let dir=tempfile::TempDir::new().unwrap();
+            let launcher=fake_launcher(dir.path(),body);
+            let error=run_one_cycle(&launcher,15268172766211174335,1,crate::child::Scenario::SqliteBatch,None).err().unwrap();
+            assert!(matches!(error,CycleError::ChildLifecycle(_)),"{error}");
+            assert!(error.to_string().contains(expected),"{error}");
+            assert_reaped(dir.path());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn readiness_lifecycle_error_aborts_continuous_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let launcher = fake_launcher(dir.path(), "exec sleep 30");
+        let opts = RunOptions {
+            cycles: 10,
+            matrix_passes: 1,
+            scenario: crate::child::Scenario::SqliteBatch,
+            ..RunOptions::default()
+        };
+        let summary = run_cycles_with(&opts, &launcher);
+        assert_eq!(summary.total_cycles, 1);
+        assert_eq!(summary.invariant_failures, 1);
+        assert_eq!(summary.fsck_violations, 0);
+        assert_eq!(summary.matrix_cycles, 0);
+        assert!(summary.invariant_failures + summary.fsck_violations + summary.matrix_failures > 0);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_reaped(dir.path());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn readiness_ordering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let launcher=fake_launcher(dir.path(),"printf 'batch_update\\t1@2\\t0\\n' > \"$d/oracle.journal\"; while [ ! -e \"$control/release\" ]; do sleep 0.003; done; touch \"$d/child.ready\"; exec sleep 30");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            run_one_cycle_with(
+                &launcher,
+                15268172766211174335,
+                1,
+                crate::child::Scenario::SqliteBatch,
+                None,
+                &mut |e| tx.send(e).unwrap(),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("pid").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let before = rx.try_recv();
+        fs::write(dir.path().join("release"), b"").unwrap();
+        let result = handle.join().unwrap();
+        assert!(matches!(before, Err(std::sync::mpsc::TryRecvError::Empty)));
+        let events: Vec<_> = rx.try_iter().collect();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            events,
+            [
+                CycleEvent::ReadyObserved,
+                CycleEvent::DelayStarted,
+                CycleEvent::KillRequested,
+                CycleEvent::Waited(std::process::ExitStatus::from_raw(libc::SIGKILL))
+            ]
+        );
+        assert!(
+            matches!(result,Err(CycleError::Verification(ref s)) if s.contains("SQLite fixture incomplete")),
+            "unexpected cycle result"
+        );
+        assert_reaped(dir.path());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_ready_then_exit_before_kill() {
+        for signal in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let body = if signal {
+                "printf 'batch_update\\t1@2\\t0\\n' > \"$d/oracle.journal\"; touch \"$d/child.ready\"; exec sleep 30"
+            } else {
+                "printf 'batch_update\\t1@2\\t0\\n' > \"$d/oracle.journal\"; touch \"$d/child.ready\"; while [ ! -e \"$control/exit\" ]; do sleep 0.003; done; exit 0"
+            };
+            let launcher = fake_launcher(dir.path(), body);
+            let mut events = Vec::new();
+            let result = run_one_cycle_with(
+                &launcher,
+                15268172766211174335,
+                1,
+                crate::child::Scenario::SqliteBatch,
+                None,
+                &mut |event| {
+                    if event == CycleEvent::DelayStarted {
+                        let pid: i32 = fs::read_to_string(dir.path().join("pid"))
+                            .unwrap()
+                            .trim()
+                            .parse()
+                            .unwrap();
+                        if signal {
+                            nix::sys::signal::kill(
+                                nix::unistd::Pid::from_raw(pid),
+                                nix::sys::signal::Signal::SIGKILL,
+                            )
+                            .unwrap();
+                        } else {
+                            fs::write(dir.path().join("exit"), b"").unwrap();
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                                if stat
+                                    .rsplit_once(')')
+                                    .unwrap()
+                                    .1
+                                    .trim_start()
+                                    .starts_with("Z ")
+                                {
+                                    break;
+                                }
+                            }
+                            assert!(Instant::now() < deadline, "fake child did not exit");
+                            std::thread::sleep(Duration::from_millis(3));
+                        }
+                    }
+                    events.push(event);
+                },
+            );
+            assert!(
+                matches!(result,Err(CycleError::ChildLifecycle(ref s)) if s.contains("exited before kill"))
+            );
+            assert_eq!(
+                events,
+                [CycleEvent::ReadyObserved, CycleEvent::DelayStarted]
+            );
+            assert_reaped(dir.path());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn readiness_finite_exit_contract() {
+        use crate::child::Scenario;
+        for (body, fp, allowed) in [
+            ("exit 0", None, true),
+            ("exec sleep 30", None, true),
+            (
+                "echo 'failpoint pack-append panic' >&2; exit 101",
+                Some("pack-append"),
+                true,
+            ),
+            (
+                "echo 'failpoint other panic' >&2; exit 101",
+                Some("pack-append"),
+                false,
+            ),
+            (
+                "echo 'generic panic' >&2; exit 101",
+                Some("pack-append"),
+                false,
+            ),
+            (
+                "echo 'Unrecognized option: dir' >&2; exit 2",
+                Some("pack-append"),
+                false,
+            ),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            // A ready but incomplete fixture makes actual recovery observable.
+            let script = format!("touch \"$d/child.ready\"; {body}");
+            let result = run_one_cycle(
+                &fake_launcher(dir.path(), &script),
+                15268172766211174335,
+                1,
+                Scenario::Default,
+                fp,
+            );
+            let error = result.err().unwrap();
+            if allowed {
+                assert!(
+                    matches!(error,CycleError::Verification(ref s) if s.contains("SQLite fixture incomplete")),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    matches!(error,CycleError::ChildLifecycle(ref s) if s.contains("recovery=Err") && s.contains("SQLite fixture incomplete")),
+                    "{error}"
+                );
+            }
+            assert_reaped(dir.path());
+        }
+        for corrupt in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let source = dir.path().join("fixture");
+            fs::create_dir_all(&source).unwrap();
+            crate::child::run_child(&source, 42, 3, Scenario::Default, false, false, None);
+            let script = if corrupt {
+                "cp -rf \"$control/fixture/.\" \"$d\"; printf broken > \"$d/meta/tree.db\"; echo unexpected >&2; exit 9"
+            } else {
+                "cp -rf \"$control/fixture/.\" \"$d\"; echo unexpected >&2; exit 9"
+            };
+            let result = run_one_cycle(
+                &fake_launcher(dir.path(), script),
+                15268172766211174335,
+                1,
+                Scenario::Default,
+                None,
+            );
+            if corrupt {
+                assert!(
+                    matches!(result,Err(CycleError::Verification(ref s)) if s.contains("unexpected finite exit")),
+                    "expected recovery failure and lifecycle evidence"
+                );
+            } else {
+                let outcome = result.unwrap_or_else(|e| panic!("{e}"));
+                assert!(outcome.default_unexpected);
+                let mut summary = Summary::default();
+                record_outcome(&mut summary, outcome, Scenario::Default, None);
+                assert_eq!(summary.default_unexpected_exits, 1);
+                assert_eq!(
+                    summary.invariant_failures + summary.fsck_violations + summary.matrix_failures,
+                    0
+                );
+            }
+            assert_reaped(dir.path());
+        }
     }
 }

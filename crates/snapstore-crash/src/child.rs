@@ -90,7 +90,6 @@ impl Journal {
 pub(crate) const BATCH_EXPERIMENT: &str = "batch-exp";
 pub(crate) const BATCH_ROOT: NodeId = NodeId(0);
 pub(crate) const BATCH_LEAVES: u64 = 256;
-#[allow(dead_code)] // Published by real children in the next lifecycle package.
 pub(crate) const READY_FILE: &str = "child.ready";
 
 const PAGES: usize = 8; // pages per FULL snapshot
@@ -104,7 +103,42 @@ const GUEST_RAM_BYTES: u64 = PAGES as u64 * PAGE_SIZE as u64;
 /// runs), the `Default` scenario forces `gc` ops early and repeatedly so an
 /// armed GC failpoint is guaranteed to be hit within the op budget (05
 /// §2) — mirrors how the sqlite-batch scenario forces its own path.
-pub fn run_child(scratch: &Path, seed: u64, ops: u64, scenario: Scenario, force_gc: bool) {
+pub fn run_child(
+    scratch: &Path,
+    seed: u64,
+    ops: u64,
+    scenario: Scenario,
+    force_gc: bool,
+    until_killed: bool,
+    parent_pid: Option<u32>,
+) {
+    if until_killed {
+        assert_eq!(
+            scenario,
+            Scenario::SqliteBatch,
+            "continuous mode requires sqlite-batch"
+        );
+        let expected = parent_pid
+            .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+            .expect("continuous mode requires a valid --parent-pid");
+        #[cfg(target_os = "linux")]
+        {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL)
+                .expect("child: arm parent-death signal");
+            assert_eq!(
+                nix::unistd::getppid().as_raw() as u32,
+                expected,
+                "child: expected parent PID mismatch"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected;
+            panic!("continuous mode requires Linux");
+        }
+        spawn_lifetime_watchdog(std::time::Duration::from_secs(120), lifetime_expired);
+    }
+
     // Arm failpoints from the environment before touching anything.
     #[cfg(feature = "failpoints")]
     let _scenario_guard = fail::FailScenario::setup();
@@ -120,7 +154,15 @@ pub fn run_child(scratch: &Path, seed: u64, ops: u64, scenario: Scenario, force_
 
     match scenario {
         Scenario::Default => run_default(&store, &meta, &mut rng, &mut journal, ops, force_gc),
-        Scenario::SqliteBatch => run_sqlite_batch(&store, &meta, &mut rng, &mut journal, ops),
+        Scenario::SqliteBatch => run_sqlite_batch(
+            &store,
+            &meta,
+            &mut rng,
+            &mut journal,
+            ops,
+            scratch,
+            until_killed,
+        ),
         Scenario::FullStack => {
             // The full-stack scenario does not use a child process for the
             // workload; the parent drives the server directly via gRPC.
@@ -130,6 +172,17 @@ pub fn run_child(scratch: &Path, seed: u64, ops: u64, scenario: Scenario, force_
             );
         }
     }
+}
+
+fn spawn_lifetime_watchdog(limit: std::time::Duration, on_expire: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        on_expire();
+    });
+}
+fn lifetime_expired() {
+    eprintln!("continuous child lifetime cap exceeded");
+    std::process::exit(1);
 }
 
 // ── Default scenario ──────────────────────────────────────────────────────────
@@ -569,11 +622,14 @@ fn run_sqlite_batch(
     rng: &mut StdRng,
     journal: &mut Journal,
     ops: u64,
+    scratch: &Path,
+    until_killed: bool,
 ) {
     let exp = ExperimentId::new(BATCH_EXPERIMENT).unwrap();
     let node_ids = setup_sqlite_batch_fixture(store, meta, BATCH_LEAVES);
     // Hammer 256-update batches.
-    for step in 0..ops {
+    let mut step = 0;
+    while until_killed || step < ops {
         let batch_marker = rng.gen::<u64>();
         let updates: Vec<NodeUpdate> = node_ids
             .iter()
@@ -597,6 +653,10 @@ fn run_sqlite_batch(
                 )
                 .expect("child: record batch acknowledgment");
         }
+        if step == 0 {
+            std::fs::write(scratch.join(READY_FILE), b"").expect("child: publish ready");
+        }
+        step += 1;
     }
 }
 
@@ -649,5 +709,60 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "batch_update\t11@12\t0\n"
         );
+    }
+    #[test]
+    fn readiness_watchdog_fires_after_limit() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(50);
+        spawn_lifetime_watchdog(limit, move || tx.send(()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(start.elapsed() >= limit);
+    }
+    #[test]
+    #[ignore = "subprocess-only: deliberately exits its test runner"]
+    fn readiness_watchdog_expiry_probe() {
+        spawn_lifetime_watchdog(std::time::Duration::from_millis(50), lifetime_expired);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        panic!("watchdog failed to terminate the child");
+    }
+    #[test]
+    fn readiness_watchdog_exits_nonzero() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stderr = std::fs::File::create(dir.path().join("stderr")).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "child::tests::readiness_watchdog_expiry_probe",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Guard(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watchdog subprocess timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        };
+        assert_eq!(status.code(), Some(1));
+        assert!(std::fs::read_to_string(dir.path().join("stderr"))
+            .unwrap()
+            .contains("continuous child lifetime cap exceeded"));
     }
 }
