@@ -87,6 +87,12 @@ impl Journal {
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
+pub(crate) const BATCH_EXPERIMENT: &str = "batch-exp";
+pub(crate) const BATCH_ROOT: NodeId = NodeId(0);
+pub(crate) const BATCH_LEAVES: u64 = 256;
+#[allow(dead_code)] // Published by real children in the next lifecycle package.
+pub(crate) const READY_FILE: &str = "child.ready";
+
 const PAGES: usize = 8; // pages per FULL snapshot
 const GUEST_RAM_BYTES: u64 = PAGES as u64 * PAGE_SIZE as u64;
 
@@ -326,7 +332,10 @@ fn run_default(
                 })
                 .collect();
 
-            if let Ok(updated_at) = meta.update_nodes(exp.clone(), updates) {
+            let updated_at = meta
+                .update_nodes(exp.clone(), updates)
+                .expect("child: update batch");
+            {
                 journal
                     .record("update_nodes", &format!("{batch_id}@{updated_at}"), step)
                     .ok();
@@ -470,14 +479,13 @@ fn run_default(
 
 // ── SQLite batch scenario ─────────────────────────────────────────────────────
 
-fn run_sqlite_batch(
+pub(crate) fn setup_sqlite_batch_fixture(
     store: &SnapshotStore,
     meta: &MetaDb,
-    rng: &mut StdRng,
-    journal: &mut Journal,
-    ops: u64,
-) {
-    let exp = ExperimentId::new("batch-exp").unwrap();
+    leaf_count: u64,
+) -> Vec<NodeId> {
+    assert!(leaf_count <= BATCH_LEAVES);
+    let exp = ExperimentId::new(BATCH_EXPERIMENT).unwrap();
 
     // Anchor every node to one real stored manifest: deep fsck verifies that
     // node snapshot_refs resolve, so an all-zero placeholder ref would be
@@ -518,7 +526,7 @@ fn run_sqlite_batch(
     // Create root.
     let root = CreateNodeParams {
         experiment_id: exp.clone(),
-        node_id: NodeId(0),
+        node_id: BATCH_ROOT,
         parent_node_id: None,
         snapshot_ref: dummy_ref.clone(),
         input_log_id: None,
@@ -529,12 +537,12 @@ fn run_sqlite_batch(
         virtual_ns: 0,
         attrs: None,
     };
-    let _ = meta.create_node(root);
+    meta.create_node(root).expect("child: create batch root");
 
-    let mut node_ids: Vec<NodeId> = vec![NodeId(0)];
+    let mut node_ids: Vec<NodeId> = Vec::new();
 
     // Pre-create 256 leaf nodes for the batch.
-    for i in 1..=256u64 {
+    for i in 1..=leaf_count {
         let params = CreateNodeParams {
             experiment_id: exp.clone(),
             node_id: NodeId(i),
@@ -548,17 +556,27 @@ fn run_sqlite_batch(
             virtual_ns: 0,
             attrs: None,
         };
-        if meta.create_node(params).is_ok() {
-            node_ids.push(NodeId(i));
-        }
+        meta.create_node(params).expect("child: create batch leaf");
+        node_ids.push(NodeId(i));
     }
 
+    node_ids
+}
+
+fn run_sqlite_batch(
+    store: &SnapshotStore,
+    meta: &MetaDb,
+    rng: &mut StdRng,
+    journal: &mut Journal,
+    ops: u64,
+) {
+    let exp = ExperimentId::new(BATCH_EXPERIMENT).unwrap();
+    let node_ids = setup_sqlite_batch_fixture(store, meta, BATCH_LEAVES);
     // Hammer 256-update batches.
     for step in 0..ops {
         let batch_marker = rng.gen::<u64>();
         let updates: Vec<NodeUpdate> = node_ids
             .iter()
-            .take(256)
             .map(|&id| {
                 let mut u = NodeUpdate::new(id);
                 u.attrs = Some(batch_marker.to_le_bytes().to_vec());
@@ -567,14 +585,17 @@ fn run_sqlite_batch(
             })
             .collect();
 
-        if let Ok(updated_at) = meta.update_nodes(exp.clone(), updates) {
+        let updated_at = meta
+            .update_nodes(exp.clone(), updates)
+            .expect("child: update batch");
+        {
             journal
                 .record(
                     "batch_update",
                     &format!("{batch_marker}@{updated_at}"),
                     step,
                 )
-                .ok();
+                .expect("child: record batch acknowledgment");
         }
     }
 }
@@ -613,4 +634,20 @@ fn hex_ref(r: &SnapshotRef) -> String {
 
 fn hex_log_id(l: &LogId) -> String {
     l.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn journal_record_visible_before_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("journal");
+        let mut journal = Journal::open(&path).unwrap();
+        journal.record("batch_update", "11@12", 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "batch_update\t11@12\t0\n"
+        );
+    }
 }

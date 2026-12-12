@@ -671,51 +671,7 @@ fn recover_and_verify(scratch: &Path, cycle_seed: u64) -> Result<u64, String> {
 
     // ── Invariant 3 (batch): acknowledged update_nodes batches are all-or-nothing
 
-    // Journal format: "batch_marker@updated_at"
-    // The batch sets attrs = batch_marker.to_le_bytes() on all nodes.
-    // We verify: either ALL nodes touched by the batch have the marker in attrs,
-    // or NONE do (wholly present or wholly absent).
-    // In the sqlite-batch scenario we do a simple check: any journaled batch
-    // must be wholly committed (all 256 nodes have the batch marker attrs).
-    for entry in journal.iter().filter(|e| e.op == "batch_update") {
-        let parts: Vec<&str> = entry.key.splitn(2, '@').collect();
-        if parts.len() != 2 {
-            continue;
-        }
-        let Ok(batch_marker) = parts[0].parse::<u64>() else {
-            continue;
-        };
-        let batch_attrs = batch_marker.to_le_bytes().to_vec();
-
-        // Query ALL nodes in batch-exp; verify all have the marker.
-        let Ok(exp) = ExperimentId::new("batch-exp") else {
-            continue;
-        };
-        let mut filter = QueryFilter::new(exp.clone());
-        filter.limit = Some(512);
-        let rows = meta
-            .query_nodes(filter)
-            .map_err(|e| format!("query_nodes: {e}"))?;
-
-        // All non-root nodes should have batch_attrs OR we should find none with it
-        // (the all-or-nothing invariant: if acknowledged, all must have it).
-        let with_marker: usize = rows
-            .iter()
-            .filter(|r| r.attrs.as_deref() == Some(&batch_attrs))
-            .count();
-        let total = rows.len().max(1);
-
-        // For an acknowledged batch with 256 nodes, either all have the marker
-        // (with_marker == total) or it's a different batch. We accept partial
-        // presence only if this entry is for a _later_ batch that overwrote it.
-        // Simplified check: if ANY node has the marker, ALL must have it.
-        if with_marker > 0 && with_marker < total {
-            return Err(format!(
-                "SQLite batch atomicity violated for marker {batch_marker}: \
-                 {with_marker}/{total} nodes updated (not all-or-nothing)"
-            ));
-        }
-    }
+    verify_sqlite_batch(&meta, scratch, &journal)?;
 
     // ── Invariant 4: logical counter monotonicity ─────────────────────────────
 
@@ -811,5 +767,409 @@ fn nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BatchAck {
+    marker: u64,
+    updated_at: u64,
+    step: u64,
+}
+
+// Unlike legacy replay, an acknowledgment requires a complete, flushed record.
+fn parse_batch_acks(mut reader: impl BufRead) -> std::io::Result<Vec<BatchAck>> {
+    let mut acks = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(&line[..line.len() - 1]) else {
+            continue;
+        };
+        let fields: Vec<_> = text.split('\t').collect();
+        if fields.len() != 3 || fields[0] != "batch_update" {
+            continue;
+        }
+        let pair: Vec<_> = fields[1].split('@').collect();
+        if pair.len() != 2 {
+            continue;
+        }
+        if let (Ok(marker), Ok(updated_at), Ok(step)) =
+            (pair[0].parse(), pair[1].parse(), fields[2].parse())
+        {
+            acks.push(BatchAck {
+                marker,
+                updated_at,
+                step,
+            });
+        }
+    }
+    Ok(acks)
+}
+
+fn read_batch_acks(scratch: &Path) -> std::io::Result<Vec<BatchAck>> {
+    parse_batch_acks(BufReader::new(fs::File::open(
+        scratch.join("oracle.journal"),
+    )?))
+}
+
+fn verify_sqlite_batch(
+    meta: &MetaDb,
+    scratch: &Path,
+    legacy: &[JournalEntry],
+) -> Result<(), String> {
+    use crate::child::{BATCH_EXPERIMENT, BATCH_LEAVES, BATCH_ROOT, READY_FILE};
+    let rows = meta
+        .query_nodes(QueryFilter::new(
+            ExperimentId::new(BATCH_EXPERIMENT).unwrap(),
+        ))
+        .map_err(|e| format!("query_nodes: {e}"))?;
+    let ready = scratch
+        .join(READY_FILE)
+        .try_exists()
+        .map_err(|e| format!("SQLite ready: {e}"))?;
+    if !ready && rows.is_empty() && !legacy.iter().any(|e| e.op == "batch_update") {
+        return Ok(());
+    }
+    let expected: HashSet<_> = (1..=BATCH_LEAVES).map(NodeId).collect();
+    if ready
+        && (rows.len() != expected.len() + 1
+            || rows.iter().map(|r| r.node_id).collect::<HashSet<_>>()
+                != expected.iter().copied().chain([BATCH_ROOT]).collect())
+    {
+        return Err(format!(
+            "SQLite fixture incomplete: expected root and {BATCH_LEAVES} leaves, got {} rows",
+            rows.len()
+        ));
+    }
+    let acks = match read_batch_acks(scratch) {
+        Ok(acks) => acks,
+        Err(e) if !ready && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("SQLite batch journal: {e}")),
+    };
+    if ready && acks.is_empty() {
+        return Err("SQLite ready journal has no valid batch acknowledgments".into());
+    }
+    for ack in acks {
+        let selected: Vec<_> = rows
+            .iter()
+            .filter(|r| r.updated_at == ack.updated_at)
+            .collect();
+        if selected.is_empty() {
+            continue;
+        } // superseded or rolled back
+        let attrs = ack.marker.to_le_bytes();
+        let matching = selected
+            .iter()
+            .filter(|r| r.attrs.as_deref() == Some(attrs.as_slice()))
+            .count();
+        let ids: HashSet<_> = selected.iter().map(|r| r.node_id).collect();
+        if ids != expected || matching != selected.len() {
+            return Err(format!("SQLite batch atomicity violated for marker {} at updated_at {}: selected={} matching={} step={}", ack.marker, ack.updated_at, selected.len(), matching, ack.step));
+        }
+    }
+    let pristine = |r: &snapstore_meta::NodeRow| {
+        r.attrs.is_none() && r.visit_count == 0 && r.updated_at == r.created_at
+    };
+    if rows.iter().any(|r| r.node_id == BATCH_ROOT && !pristine(r)) {
+        return Err("SQLite root mutated".into());
+    }
+    let leaves: Vec<_> = rows
+        .iter()
+        .filter(|r| expected.contains(&r.node_id))
+        .collect();
+    if leaves.iter().any(|r| !pristine(r)) {
+        let first = leaves[0];
+        if leaves.len() != expected.len()
+            || leaves.iter().any(|r| {
+                (r.updated_at, &r.attrs, r.visit_count)
+                    != (first.updated_at, &first.attrs, first.visit_count)
+            })
+        {
+            return Err("SQLite batch cohort non-uniform".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child::{setup_sqlite_batch_fixture, BATCH_EXPERIMENT, BATCH_LEAVES, READY_FILE};
+    use snapstore_meta::NodeUpdate;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn sqlite_batch_no_crash_repro() {
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::child::run_child(
+            dir.path(),
+            77777,
+            3,
+            crate::child::Scenario::SqliteBatch,
+            false,
+        );
+        let acks = read_batch_acks(dir.path()).unwrap();
+        assert_eq!(acks.len(), 3);
+        assert_eq!(acks.iter().map(|a| a.step).collect::<Vec<_>>(), [0, 1, 2]);
+        let meta = MetaDb::open(&dir.path().join("meta/tree.db")).unwrap();
+        let rows = meta
+            .query_nodes(QueryFilter::new(
+                ExperimentId::new(BATCH_EXPERIMENT).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(rows.len(), 257);
+        let last = acks.last().unwrap();
+        let root = rows.iter().find(|r| r.node_id == NodeId(0)).unwrap();
+        assert!(root.attrs.is_none());
+        assert_eq!(root.visit_count, 0);
+        assert_eq!(root.updated_at, root.created_at);
+        for r in rows.iter().filter(|r| r.node_id != NodeId(0)) {
+            assert_eq!(r.updated_at, last.updated_at);
+            assert_eq!(
+                r.attrs.as_deref(),
+                Some(last.marker.to_le_bytes().as_slice())
+            );
+            assert_eq!(r.visit_count, 3);
+        }
+        drop(meta);
+        recover_and_verify(dir.path(), 77777).unwrap();
+    }
+
+    fn setup(path: &Path, count: u64) {
+        let store = SnapshotStore::open(&path.join("store")).unwrap();
+        let meta = MetaDb::open(&path.join("meta/tree.db")).unwrap();
+        assert_eq!(
+            setup_sqlite_batch_fixture(&store, &meta, count).len(),
+            count as usize
+        );
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &to.join(e.file_name()));
+            } else {
+                fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    fn fixture() -> tempfile::TempDir {
+        static SOURCE: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let source = SOURCE.get_or_init(|| {
+            let dir = tempfile::TempDir::new().unwrap();
+            setup(dir.path(), BATCH_LEAVES);
+            let conn = rusqlite::Connection::open(dir.path().join("meta/tree.db")).unwrap();
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(busy, 0);
+            conn.close().unwrap();
+            dir
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        copy_tree(&source.path().join("store"), &dir.path().join("store"));
+        fs::create_dir_all(dir.path().join("meta")).unwrap();
+        fs::copy(
+            source.path().join("meta/tree.db"),
+            dir.path().join("meta/tree.db"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn batch(path: &Path, count: u64, marker: u64, ack: bool) -> u64 {
+        let meta = MetaDb::open(&path.join("meta/tree.db")).unwrap();
+        let updates = (1..=count)
+            .map(|i| {
+                let mut u = NodeUpdate::new(NodeId(i));
+                u.attrs = Some(marker.to_le_bytes().to_vec());
+                u.visit_count_delta = 1;
+                u
+            })
+            .collect();
+        let stamp = meta
+            .update_nodes(ExperimentId::new(BATCH_EXPERIMENT).unwrap(), updates)
+            .unwrap();
+        drop(meta);
+        if ack {
+            fs::write(
+                path.join("oracle.journal"),
+                format!("batch_update\t{marker}@{stamp}\t0\n"),
+            )
+            .unwrap();
+        }
+        stamp
+    }
+    fn sql(path: &Path, statement: &str) {
+        rusqlite::Connection::open(path.join("meta/tree.db"))
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    }
+    fn rejects(path: &Path, parts: &[&str]) {
+        let e = recover_and_verify(path, 77777).unwrap_err();
+        for p in parts {
+            assert!(e.contains(p), "expected {p:?}, got {e}");
+        }
+    }
+
+    #[test]
+    fn sqlite_batch_superseded_ack_passes() {
+        let dir = fixture();
+        recover_and_verify(dir.path(), 77777).unwrap(); // distinct creation stamps are pristine
+        let first = batch(dir.path(), 256, 11, true);
+        let second = batch(dir.path(), 256, 22, false);
+        fs::write(
+            dir.path().join("oracle.journal"),
+            format!("batch_update\t11@{first}\t0\nbatch_update\t22@{second}\t1\n"),
+        )
+        .unwrap();
+        recover_and_verify(dir.path(), 77777).unwrap();
+        batch(dir.path(), 256, 33, false); // complete unjournaled later commit
+        recover_and_verify(dir.path(), 77777).unwrap();
+    }
+    #[test]
+    fn sqlite_batch_marker_corruption_is_detected() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        sql(dir.path(), "UPDATE nodes SET attrs=x'00' WHERE node_id=1");
+        rejects(
+            dir.path(),
+            &[
+                "SQLite batch atomicity violated",
+                "selected=256 matching=255",
+            ],
+        );
+    }
+    #[test]
+    fn sqlite_batch_uniform_wrong_marker_is_detected() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        sql(dir.path(), "UPDATE nodes SET attrs=x'00' WHERE node_id>0");
+        rejects(
+            dir.path(),
+            &["SQLite batch atomicity violated", "selected=256 matching=0"],
+        );
+    }
+    #[test]
+    fn sqlite_batch_root_in_timestamp_group_is_detected() {
+        let dir = fixture();
+        let stamp = batch(dir.path(), 256, 11, true);
+        sql(dir.path(),&format!("UPDATE nodes SET attrs=(SELECT attrs FROM nodes WHERE node_id=1), updated_at={stamp}, visit_count=1 WHERE node_id=0"));
+        rejects(
+            dir.path(),
+            &[
+                "SQLite batch atomicity violated",
+                "selected=257 matching=257",
+            ],
+        );
+    }
+    #[test]
+    fn sqlite_batch_partial_rows_are_detected() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        batch(dir.path(), 128, 22, true);
+        rejects(
+            dir.path(),
+            &[
+                "SQLite batch atomicity violated",
+                "selected=128 matching=128",
+            ],
+        );
+    }
+    #[test]
+    fn sqlite_batch_ready_fixture_missing_leaf_is_detected() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        fs::write(dir.path().join(READY_FILE), b"").unwrap();
+        sql(dir.path(), "DELETE FROM nodes WHERE node_id=256");
+        rejects(dir.path(), &["SQLite fixture incomplete"]);
+    }
+    #[test]
+    fn sqlite_batch_unready_partial_setup_passes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        setup(dir.path(), 128);
+        assert!(!dir.path().join(READY_FILE).exists());
+        assert!(parse_journal(dir.path()).is_empty());
+        recover_and_verify(dir.path(), 77777).unwrap();
+    }
+    #[test]
+    fn sqlite_batch_timestamp_only_tear_is_detected() {
+        let dir = fixture();
+        assert!(parse_journal(dir.path()).is_empty());
+        sql(
+            dir.path(),
+            "UPDATE nodes SET updated_at=updated_at+10000 WHERE node_id=1",
+        );
+        rejects(dir.path(), &["SQLite batch cohort non-uniform"]);
+        let dir = fixture();
+        sql(
+            dir.path(),
+            "UPDATE nodes SET updated_at=updated_at+10000 WHERE node_id=0",
+        );
+        rejects(dir.path(), &["SQLite root mutated"]);
+    }
+    #[test]
+    fn sqlite_batch_unacked_partial_rows_are_detected() {
+        let dir = fixture();
+        batch(dir.path(), 128, 22, false);
+        assert!(parse_journal(dir.path()).is_empty());
+        rejects(dir.path(), &["SQLite batch cohort non-uniform"]);
+    }
+    #[test]
+    fn sqlite_batch_journal_records_are_complete() {
+        let valid = b"batch_update\t11@12\t0\n";
+        let mut text = valid.to_vec();
+        text.extend_from_slice(b"batch_update\t13@14\t1\nextra\tignored\t0\nbatch_update\tx@12\t0\nbatch_update\t1@x\t0\nbatch_update\t1@2@3\t0\nbatch_update\t1@2\tx\nbatch_update\t1@2\t0\textra\nbatch_update\t15@16\t2");
+        let acks = parse_batch_acks(text.as_slice()).unwrap();
+        assert_eq!(
+            acks,
+            [
+                BatchAck {
+                    marker: 11,
+                    updated_at: 12,
+                    step: 0
+                },
+                BatchAck {
+                    marker: 13,
+                    updated_at: 14,
+                    step: 1
+                }
+            ]
+        );
+        for content in [b"".as_slice(), b"batch_update\t1@2\t0"] {
+            let dir = fixture();
+            batch(dir.path(), 256, 11, false);
+            fs::write(dir.path().join(READY_FILE), b"").unwrap();
+            fs::write(dir.path().join("oracle.journal"), content).unwrap();
+            rejects(dir.path(), &["no valid batch acknowledgments"]);
+        }
+        let dir = fixture();
+        batch(dir.path(), 256, 11, false);
+        fs::write(dir.path().join(READY_FILE), b"").unwrap();
+        rejects(dir.path(), &["SQLite batch journal"]);
+        fs::create_dir(dir.path().join("oracle.journal")).unwrap();
+        rejects(dir.path(), &["SQLite batch journal"]);
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("oracle.journal"),
+            "gc_done\tx\treaped=a:1\ncreate_node\te/2\t3",
+        )
+        .unwrap();
+        let legacy = parse_journal(dir.path());
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].rest, "reaped=a:1");
+        assert_eq!(legacy[1].op, "create_node");
+        assert!(read_batch_acks(dir.path()).unwrap().is_empty());
     }
 }
