@@ -14,8 +14,8 @@ on:
   workflow_dispatch:
 jobs:
   # Gate S5 sign-off profile: 1,000 randomized kill cycles, zero invariant
-  # violations; failpoint matrix (9 boundaries) × 50; SQLite batch-atomicity
-  # loop × 200.
+  # violations; failpoint matrix (15 boundaries) × 50 = 750 cases;
+  # SQLite batch-atomicity loop × 200.
   crash-suite:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -41,7 +41,8 @@ jobs:
   # would blow the timeout; sharding keeps the count instead of lowering
   # it.  --nocapture keeps the GC_PROP_SEED=/GC_READ_RETRIES lines in the
   # job log for scraping; the R2 retry-counter assertion (> 0) is armed at
-  # this case count.
+  # this case count, with deterministic stale-location coverage and an isolated
+  # disabled/enabled retry counter control.
   gc-properties-deep:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -59,7 +60,7 @@ jobs:
           path: control-plane
           ref: ca9ee9048d7fca8eec5fe512011b011128e2b0c3
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p snapstore-server --test gc_properties --features snapstore-server/gc-test-hooks -- --nocapture
+      - run: cargo test -p snapstore-server --test gc_properties --test gc_r2_retry --features snapstore-server/gc-test-hooks -- --nocapture
         working-directory: repo
         env:
           GC_PROP_CASES: "2500"

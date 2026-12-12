@@ -21,6 +21,10 @@ gc-test-hooks = ["snapstore-store/gc-test-hooks"]
 name = "gc_properties"
 required-features = ["gc-test-hooks"]
 
+[[test]]
+name = "gc_r2_retry"
+required-features = ["gc-test-hooks"]
+
 [dependencies]
 # workspace deps
 prost        = { workspace = true }

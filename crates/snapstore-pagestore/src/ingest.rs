@@ -35,6 +35,15 @@ use crate::read_cache::ReadHandleCache;
 #[cfg(any(test, feature = "gc-test-hooks"))]
 pub static GC_READ_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// Test-only stale location injected into the calling thread's next `get_batch`
+// lookup, so GC tests can drive the real batched read routing from a location
+// captured before GC repointed the index.
+#[cfg(any(test, feature = "gc-test-hooks"))]
+thread_local! {
+    static GC_TEST_STALE_LOC: std::cell::Cell<Option<(PageHash, PageLoc)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 // ── Error ─────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, thiserror::Error)]
@@ -411,7 +420,13 @@ impl PageStore {
         let mut lookups: Vec<(usize, PageHash, PageLoc)> = Vec::with_capacity(hashes.len());
 
         for (i, hash) in hashes.iter().enumerate() {
-            if let Some(loc) = self.index.get(hash) {
+            let loc = self.index.get(hash);
+            #[cfg(any(test, feature = "gc-test-hooks"))]
+            let loc = match GC_TEST_STALE_LOC.with(|s| s.get()) {
+                Some((stale_hash, stale_loc)) if stale_hash == *hash => Some(stale_loc),
+                _ => loc,
+            };
+            if let Some(loc) = loc {
                 lookups.push((i, *hash, loc));
             }
             // Not found entries stay as None.
@@ -579,6 +594,26 @@ impl PageStore {
         }
 
         Ok(results)
+    }
+
+    /// Read `hash` through the real `get_batch` routing as if its index lookup
+    /// had returned `stale_loc` (a location captured before GC repointed it),
+    /// so the sealed-pack open failure and ENOENT retry are both exercised.
+    #[cfg(any(test, feature = "gc-test-hooks"))]
+    pub fn read_via_stale_loc_for_gc_test(
+        &self,
+        hash: &PageHash,
+        stale_loc: PageLoc,
+    ) -> Result<Option<bytes::Bytes>, StoreError> {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                GC_TEST_STALE_LOC.with(|s| s.set(None));
+            }
+        }
+        GC_TEST_STALE_LOC.with(|s| s.set(Some((*hash, stale_loc))));
+        let _reset = Reset;
+        self.get(hash)
     }
 
     /// Internal helper: read a page from a sealed pack via the LRU handle cache,
@@ -1129,6 +1164,39 @@ fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn stale_loc_retry_propagates_missing_pack_and_pruned_index() {
+        for remove_index in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let store = PageStore::open(dir.path(), StoreOptions::default()).unwrap();
+            let page = [0x5a; PAGE_SIZE];
+            let outcome = store.ingest(&[&page]).unwrap().remove(0);
+            store.rotate_active().unwrap();
+            let loc = store.index.get(&outcome.hash).unwrap();
+            assert_eq!(
+                store
+                    .read_record(loc.pack, loc.offset, &outcome.hash)
+                    .unwrap()
+                    .as_ref(),
+                page
+            );
+            store.invalidate_pack_handle(loc.pack);
+            store.delete_pack(loc.pack).unwrap();
+            if remove_index {
+                assert!(store.remove_if_in_pack(&outcome.hash, loc.pack));
+            }
+            let result = store.read_via_stale_loc_for_gc_test(&outcome.hash, loc);
+            if remove_index {
+                assert!(matches!(result, Ok(None)), "{result:?}");
+            } else {
+                assert!(
+                    matches!(result,Err(StoreError::Io(ref e)) if e.kind()==std::io::ErrorKind::NotFound),
+                    "{result:?}"
+                );
+            }
+        }
+    }
 
     fn make_unique_pages(count: usize) -> Vec<Box<[u8; PAGE_SIZE]>> {
         (0..count)

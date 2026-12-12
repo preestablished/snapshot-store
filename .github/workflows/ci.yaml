@@ -54,10 +54,11 @@ jobs:
       # M7 GC property suite (gate AC 1, 04-property-suite.md).  The
       # gc-test-hooks feature is separate from failpoints, so it needs its
       # own clippy pass; the gc_properties target has required-features and
-      # is skipped by the plain --workspace run above.
+      # is skipped by the plain --workspace run above. Include the isolated
+      # disabled/enabled retry control alongside deterministic property coverage.
       - run: cargo clippy -p snapstore-server --tests --features snapstore-server/gc-test-hooks -- -D warnings
         working-directory: repo
-      - run: cargo test -p snapstore-server --test gc_properties --features snapstore-server/gc-test-hooks
+      - run: cargo test -p snapstore-server --test gc_properties --test gc_r2_retry --features snapstore-server/gc-test-hooks
         working-directory: repo
         env:
           GC_PROP_CASES: "500"

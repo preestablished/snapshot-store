@@ -1264,51 +1264,176 @@ fn hex8(r: &[u8; 32]) -> String {
 
 // ── R2 retry-path exerciser ───────────────────────────────────────────────────
 
-/// Drive the R2 repoint→unlink race until the read-retry path fires.
-///
-/// A reader thread tight-loops byte-verified resolves of ONE multi-pack
-/// ref while the main thread runs aggressive GC cycles (threshold 1.01
-/// rewrites every live pack each cycle, so every cycle repoints + unlinks
-/// every pack).  Returns the observed `GC_READ_RETRIES` delta; any reader
-/// error (an R2 violation) fails.  Bounded by `max_cycles` — in practice
-/// the retry fires within a few dozen cycles.
-pub fn exercise_r2_retry(max_cycles: u32) -> Result<u64, String> {
-    use snapstore_pagestore::ingest::GC_READ_RETRIES;
+/// Local proof of reads through saved locations after GC has unlinked their packs.
+#[derive(Debug)]
+pub struct R2Evidence {
+    pub local_probes: u64,
+    pub ordinary_reads: u64,
+    pub relevant_hooks: u64,
+    pub gc_cycles: u64,
+    pub old_packs: usize,
+    pub retry_delta: u64,
+}
+
+/// One GC cycle, with exactly one saved live location per selected old pack.
+pub fn exercise_r2_retry(force_stale_read: bool) -> Result<R2Evidence, String> {
+    use snapstore_pagestore::ingest::{StoreError, GC_READ_RETRIES};
+    use snapstore_pagestore::pack::PackError;
+    use snapstore_types::{PackId, PageLoc};
 
     let mut ex = TapeExec::new()?;
-    // 48 pages ≈ 3 packs at 16 records/pack.
     ex.apply_op(&Op::CommitFull {
         pages: vec![PageGen::Fresh; 48],
     })?;
     let reff = ex.model.nodes[0].reff;
     let expected = ex.model.expected_flat(&reff);
-
-    let before = GC_READ_RETRIES.load(Ordering::Relaxed);
-    let stop = Arc::new(AtomicBool::new(false));
-    let reader = {
+    let content = ex.model.content.clone();
+    ex.store
+        .pages()
+        .rotate_active()
+        .map_err(|e| format!("fixture rotate: {e}"))?;
+    let selected: HashSet<_> = ex
+        .store
+        .pages()
+        .sealed_pack_ids()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|p| {
+            ex.store
+                .pages()
+                .pack_entries(*p)
+                .iter()
+                .any(|(h, _)| content.contains_key(h))
+        })
+        .collect();
+    if selected.is_empty() {
+        return Err("R2 fixture has no live sealed packs".into());
+    }
+    #[derive(Default)]
+    struct State {
+        captures: HashMap<PackId, (PageHash, PageLoc, [u8; PAGE_SIZE])>,
+        before: HashSet<PackId>,
+        after: HashSet<PackId>,
+        probes: u64,
+        reads: u64,
+        errors: Vec<String>,
+    }
+    let state = Arc::new(Mutex::new(State::default()));
+    let before_counter = GC_READ_RETRIES.load(Ordering::Relaxed);
+    let hooks = {
+        let state = Arc::clone(&state);
         let store = Arc::clone(&ex.store);
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || -> Result<(), String> {
-            while !stop.load(Ordering::Relaxed) {
-                verify_ref(&store, &reff, &expected)
-                    .map_err(|e| format!("R2 exerciser reader: {e}"))?;
+        let selected = selected.clone();
+        let expected = expected.clone();
+        GcHooks::with_callback(move |point| {
+            let result = (|| -> Result<(), String> {
+                match point {
+                    GcPoint::BeforeFinalize(pack) => {
+                        if !selected.contains(&pack) {
+                            return Err(format!("unexpected old pack {pack:?}"));
+                        }
+                        let (hash, loc) = store
+                            .pages()
+                            .pack_entries(pack)
+                            .into_iter()
+                            .find(|(h, _)| content.contains_key(h))
+                            .ok_or_else(|| {
+                                format!("no live old location at BeforeFinalize({pack:?})")
+                            })?;
+                        if loc.pack != pack {
+                            return Err("capture points outside old pack".into());
+                        }
+                        let bytes = page(content[&hash]);
+                        let mut state = state.lock().unwrap();
+                        if !state.before.insert(pack) {
+                            return Err("duplicate BeforeFinalize".into());
+                        }
+                        state.captures.insert(pack, (hash, loc, bytes));
+                    }
+                    GcPoint::AfterUnlink(pack) => {
+                        let (hash, loc, bytes) = state
+                            .lock()
+                            .unwrap()
+                            .captures
+                            .remove(&pack)
+                            .ok_or_else(|| format!("AfterUnlink({pack:?}) without capture"))?;
+                        if loc.pack != pack
+                            || store
+                                .pages()
+                                .sealed_pack_ids()
+                                .map_err(|e| e.to_string())?
+                                .contains(&pack)
+                        {
+                            return Err("old pack still exists after unlink".into());
+                        }
+                        // GC must evict its own warmed handle. Extra invalidation here would mask a regression.
+                        match store.pages().read_record(pack, loc.offset, &hash) {
+                            Err(StoreError::Io(e) | StoreError::Pack(PackError::Io(e)))
+                                if e.kind() == std::io::ErrorKind::NotFound => {}
+                            other => {
+                                return Err(format!(
+                                    "stale direct read must encounter ENOENT: {other:?}"
+                                ))
+                            }
+                        }
+                        if force_stale_read {
+                            let got = store
+                                .pages()
+                                .read_via_stale_loc_for_gc_test(&hash, loc)
+                                .map_err(|e| format!("stale retry: {e}"))?
+                                .ok_or("stale retry lost live page")?;
+                            if got.as_ref() != bytes {
+                                return Err("stale retry returned wrong bytes".into());
+                            }
+                            state.lock().unwrap().probes += 1;
+                        }
+                        verify_ref(&store, &reff, &expected)?;
+                        let mut state = state.lock().unwrap();
+                        if !state.after.insert(pack) {
+                            return Err("duplicate AfterUnlink".into());
+                        }
+                        state.reads += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                state.lock().unwrap().errors.push(error);
             }
-            Ok(())
         })
     };
-
-    let mut result = Ok(());
-    for _ in 0..max_cycles {
-        if let Err(e) = run_gc_cycle(&ex.store, &ex.meta, &aggressive_opts(), &GcHooks::none()) {
-            result = Err(format!("exerciser run_gc_cycle: {e}"));
-            break;
-        }
-        if GC_READ_RETRIES.load(Ordering::Relaxed) > before {
-            break;
-        }
+    run_gc_cycle(&ex.store, &ex.meta, &aggressive_opts(), &hooks)
+        .map_err(|e| format!("R2 fixture GC: {e}"))?;
+    verify_ref(&ex.store, &reff, &expected)?;
+    let mut state = state.lock().unwrap();
+    if !state.errors.is_empty() {
+        return Err(state.errors.join("; "));
     }
-    stop.store(true, Ordering::Relaxed);
-    reader.join().expect("exerciser reader panicked")?;
-    result?;
-    Ok(GC_READ_RETRIES.load(Ordering::Relaxed) - before)
+    if state.before != selected || state.after != selected || !state.captures.is_empty() {
+        return Err(format!(
+            "R2 hook coverage incomplete: selected={} before={} after={} pending={}",
+            selected.len(),
+            state.before.len(),
+            state.after.len(),
+            state.captures.len()
+        ));
+    }
+    let expected_probes = if force_stale_read {
+        selected.len() as u64
+    } else {
+        0
+    };
+    if state.probes != expected_probes {
+        return Err("R2 local probe count does not match selected packs".into());
+    }
+    state.reads += 1;
+    Ok(R2Evidence {
+        local_probes: state.probes,
+        ordinary_reads: state.reads,
+        relevant_hooks: (state.before.len() + state.after.len()) as u64,
+        gc_cycles: 1,
+        old_packs: selected.len(),
+        retry_delta: GC_READ_RETRIES.load(Ordering::Relaxed) - before_counter,
+    })
 }

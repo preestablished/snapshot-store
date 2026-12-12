@@ -1,9 +1,102 @@
 // ── Integration tests for snapstore-crash ────────────────────────────────────
 
-use snapstore_crash::{run_cycles, RunOptions, Scenario};
+use snapstore_crash::{RunOptions, Scenario, Summary};
 use std::path::Path;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// Exercise the actual production entry point; current_exe in libtest is not the CLI.
+fn run_cycles(opts: &RunOptions) -> Summary {
+    let scenario = match opts.scenario {
+        Scenario::Default => "default",
+        Scenario::SqliteBatch => "sqlite-batch",
+        Scenario::FullStack => "full-stack",
+    };
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_snapstore-crash"));
+    command.args([
+        "run",
+        "--scenario",
+        scenario,
+        "--cycles",
+        &opts.cycles.to_string(),
+        "--seed",
+        &opts.seed.to_string(),
+        "--matrix-passes",
+        &opts.matrix_passes.to_string(),
+        "--ops-per-cycle",
+        &opts.ops_per_cycle.to_string(),
+    ]);
+    if let Some(fp) = &opts.failpoint {
+        command.args(["--failpoint", fp]);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("{stdout}{stderr}");
+    if opts.scenario == Scenario::SqliteBatch
+        && opts.seed == 77777
+        && opts.cycles == 10
+        && opts.matrix_passes == 0
+    {
+        let actual: Vec<_> = stderr
+            .lines()
+            .filter(|l| l.starts_with("cycle_seed="))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                "cycle_seed=15268172766211174335 delay_ms=83",
+                "cycle_seed=15529742790764224782 delay_ms=86",
+                "cycle_seed=9337540581964477867 delay_ms=169",
+                "cycle_seed=2180189333631591698 delay_ms=197",
+                "cycle_seed=15270066464505141604 delay_ms=55",
+                "cycle_seed=12163091339592202399 delay_ms=32",
+                "cycle_seed=1927994800145299247 delay_ms=63",
+                "cycle_seed=10160670957791169720 delay_ms=122",
+                "cycle_seed=6476703910957698255 delay_ms=150",
+                "cycle_seed=3714607147287303656 delay_ms=117",
+            ]
+        );
+    }
+
+    assert!(
+        output.status.success(),
+        "CLI status={} stdout={stdout} stderr={stderr}",
+        output.status
+    );
+    let done = stdout
+        .lines()
+        .find(|l| l.starts_with("DONE "))
+        .expect("missing DONE summary");
+    let fields: std::collections::HashMap<_, _> = done
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|p| p.split_once('='))
+        .collect();
+    let count = |key| {
+        fields
+            .get(key)
+            .unwrap_or_else(|| panic!("missing {key}: {done}"))
+            .parse::<u64>()
+            .unwrap()
+    };
+    Summary {
+        total_cycles: count("cycles"),
+        invariant_failures: count("inv_failures"),
+        fsck_violations: count("fsck_violations"),
+        matrix_cycles: count("matrix_cycles"),
+        matrix_failures: count("matrix_failures"),
+        total_leaked_pages: count("total_leaked_pages"),
+        elapsed_secs: fields["elapsed"].trim_end_matches('s').parse().unwrap(),
+        cycles_per_sec: fields["cycles/s"].parse().unwrap(),
+        sqlite_ready_cycles: count("sqlite_ready_cycles"),
+        sqlite_killed_after_ack: count("sqlite_killed_after_ack"),
+        sqlite_post_ready_acks: count("sqlite_post_ready_acks"),
+        default_killed_cycles: count("default_killed_cycles"),
+        default_completed_before_kill: count("default_completed_before_kill"),
+        default_unexpected_exits: count("default_unexpected_exits"),
+    }
+}
 
 fn make_store(dir: &Path) -> (snapstore_store::SnapshotStore, snapstore_meta::MetaDb) {
     let store_root = dir.join("store");
@@ -409,6 +502,10 @@ fn sqlite_batch_10_cycles() {
         failpoint: None,
     };
     let summary = run_cycles(&opts);
+    assert_eq!(summary.total_cycles, 10);
+    assert_eq!(summary.fsck_violations, 0);
+    assert_eq!(summary.sqlite_ready_cycles, 10);
+    assert_eq!(summary.sqlite_killed_after_ack, 10);
     assert_eq!(
         summary.invariant_failures, 0,
         "sqlite-batch invariant failures: {summary:?}"
@@ -425,35 +522,20 @@ fn sqlite_batch_10_cycles() {
 // suite.  It is somewhat slower than the library-mode tests (~5-15 s total)
 // but well within the accepted 2.5-minute budget.
 //
-// NOTE: because `cargo test` places the test binary in `target/<profile>/deps/`
-// while the server binary lives in `target/<profile>/`, we probe BOTH locations.
+// The real CLI (CARGO_BIN_EXE_snapstore-crash, in target/<profile>/) launches the
+// workload and its find_server_binary() looks beside its own executable, so the
+// server must exist in that directory; a copy elsewhere does not count.
 #[test]
 fn full_stack_five_cycles() {
-    // Ensure the server binary exists. We probe two locations:
-    //   1. Next to the current test exe (target/<profile>/deps/snapstore-server).
-    //   2. One directory up (target/<profile>/snapstore-server) — the normal
-    //      cargo output location for `cargo build -p snapstore-server`.
-    //
-    // If neither exists, we build it via `cargo build -p snapstore-server`.
-
-    let current_exe = std::env::current_exe().expect("current_exe");
-    let exe_dir = current_exe.parent().expect("parent of current_exe");
-
-    // Check next to test binary (deps/).
-    let candidate_deps = exe_dir.join("snapstore-server");
-    // Check sibling directory (target/<profile>/).
-    let candidate_profile = exe_dir.parent().map(|p| p.join("snapstore-server"));
-
-    let server_binary_present = candidate_deps.exists()
-        || candidate_profile
-            .as_ref()
-            .map(|p| p.exists())
-            .unwrap_or(false);
-
-    if !server_binary_present {
+    let cli = Path::new(env!("CARGO_BIN_EXE_snapstore-crash"));
+    let server = cli
+        .parent()
+        .expect("parent of snapstore-crash CLI")
+        .join("snapstore-server");
+    if !server.exists() {
         eprintln!(
-            "full_stack_five_cycles: snapstore-server binary not found; \
-             building with `cargo build -p snapstore-server` ..."
+            "full_stack_five_cycles: {} not found; building with `cargo build -p snapstore-server` ...",
+            server.display()
         );
         let status =
             std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -464,31 +546,11 @@ fn full_stack_five_cycles() {
                 .expect("failed to run cargo build");
         assert!(status.success(), "cargo build -p snapstore-server failed");
     }
-
-    // Now run via run_cycles which internally calls find_server_binary().
-    // find_server_binary() looks next to current_exe() at runtime.
-    // The test binary is in target/<profile>/deps/; the server is in
-    // target/<profile>/.  We need to make sure find_server_binary finds it.
-    //
-    // Since find_server_binary only looks at current_exe().parent(), which for
-    // the integration test is target/<profile>/deps/, we create a symlink (or
-    // copy) there if needed.
-    let server_in_deps = candidate_deps.clone();
-    if !server_in_deps.exists() {
-        // Try to symlink from the profile dir.
-        if let Some(ref profile_path) = candidate_profile {
-            if profile_path.exists() {
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(profile_path, &server_in_deps);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = std::fs::copy(profile_path, &server_in_deps);
-                }
-            }
-        }
-    }
+    assert!(
+        server.exists(),
+        "snapstore-server missing beside the CLI at {}",
+        server.display()
+    );
 
     // Run 5 cycles.
     let opts = RunOptions {
@@ -501,15 +563,10 @@ fn full_stack_five_cycles() {
     };
     let summary = run_cycles(&opts);
 
-    // If we got 0 cycles (binary still not found), treat as a skip (warn but pass).
-    if summary.total_cycles == 0 {
-        eprintln!(
-            "WARN: full_stack_five_cycles: server binary not found even after build attempt; \
-             skipping test"
-        );
-        return;
-    }
-
+    assert_eq!(
+        summary.total_cycles, 5,
+        "full-stack must run every requested cycle: {summary:?}"
+    );
     assert_eq!(
         summary.invariant_failures, 0,
         "full-stack invariant failures in 5 cycles: {summary:?}"
@@ -693,4 +750,157 @@ fn populate_gc_fixture_smoke() {
         refs, sorted,
         "expected-surviving-refs.txt must be sorted+deduped"
     );
+}
+
+struct ProcessGuard(std::process::Child);
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+// Synchronization observer only. Recovery and DONE use the private production parser.
+fn complete_batch_acks(path: &Path) -> usize {
+    let data = std::fs::read(path.join("oracle.journal")).unwrap_or_default();
+    data.split_inclusive(|b| *b == b'\n')
+        .filter(|line| {
+            if line.last() != Some(&b'\n') {
+                return false;
+            }
+            let Ok(text) = std::str::from_utf8(&line[..line.len() - 1]) else {
+                return false;
+            };
+            let fields: Vec<_> = text.split('\t').collect();
+            if fields.len() != 3 || fields[0] != "batch_update" || fields[2].parse::<u64>().is_err()
+            {
+                return false;
+            }
+            let pair: Vec<_> = fields[1].split('@').collect();
+            pair.len() == 2 && pair.iter().all(|v| v.parse::<u64>().is_ok())
+        })
+        .count()
+}
+fn wait_until(mut condition: impl FnMut() -> bool, limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while !condition() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bounded observation timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_batch_continuous_child_progresses() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_snapstore-crash"))
+        .args(["child", "--dir"])
+        .arg(dir.path())
+        .args([
+            "--seed",
+            "77777",
+            "--scenario",
+            "sqlite-batch",
+            "--until-killed",
+            "--parent-pid",
+            &std::process::id().to_string(),
+            "--ops",
+            "1",
+        ])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = ProcessGuard(child);
+    wait_until(
+        || {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "continuous child exited"
+            );
+            dir.path().join("child.ready").exists() && complete_batch_acks(dir.path()) >= 2
+        },
+        std::time::Duration::from_secs(30),
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    child.0.kill().unwrap();
+    let status = child.0.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    let count = complete_batch_acks(dir.path());
+    assert!(count >= 2);
+    eprintln!("continuous progress ops=1 valid_acks={count} signal=SIGKILL");
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn readiness_parent_death_stops_writer() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let dir = tempfile::TempDir::new().unwrap();
+    let pid_file = dir.path().join("writer.pid");
+    let supervisor=std::process::Command::new("/bin/sh")
+        .arg("-c").arg("\"$1\" child --dir \"$2\" --seed 77777 --scenario sqlite-batch --until-killed --parent-pid $$ --ops 1 & writer=$!; echo $writer > \"$3.tmp\" && mv \"$3.tmp\" \"$3\"; wait $writer")
+        .arg("supervisor").arg(env!("CARGO_BIN_EXE_snapstore-crash")).arg(dir.path()).arg(&pid_file)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let mut supervisor = ProcessGuard(supervisor);
+    // Even a failed readiness assertion must terminate the orphan writer.
+    struct WriterGuard(Option<Pid>);
+    impl Drop for WriterGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = kill(pid, Signal::SIGKILL);
+            }
+        }
+    }
+    let mut writer = WriterGuard(None);
+    wait_until(
+        || {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                writer.0 = Some(Pid::from_raw(text.trim().parse().unwrap()));
+            }
+            assert!(supervisor.0.try_wait().unwrap().is_none());
+            writer.0.is_some()
+                && dir.path().join("child.ready").exists()
+                && complete_batch_acks(dir.path()) >= 2
+        },
+        std::time::Duration::from_secs(30),
+    );
+    supervisor.0.kill().unwrap();
+    supervisor.0.wait().unwrap();
+    let pid = writer.0.unwrap();
+    wait_until(
+        || match std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw())) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(s) => s
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with("Z ")),
+            Err(e) => panic!("proc read: {e}"),
+        },
+        std::time::Duration::from_secs(5),
+    );
+    writer.0 = None; // absent or terminated zombie; the test cannot reap an orphan
+    eprintln!("parent-death writer observed absent or zombie within five seconds");
+    let mismatch = tempfile::TempDir::new().unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_snapstore-crash"))
+        .args(["child", "--dir"])
+        .arg(mismatch.path())
+        .args([
+            "--seed",
+            "77777",
+            "--scenario",
+            "sqlite-batch",
+            "--until-killed",
+            "--parent-pid",
+            "1",
+        ])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = ProcessGuard(child);
+    wait_until(
+        || child.0.try_wait().unwrap().is_some(),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(!child.0.wait().unwrap().success());
+    assert!(!mismatch.path().join("child.ready").exists());
 }
