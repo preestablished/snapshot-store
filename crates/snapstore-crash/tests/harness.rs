@@ -522,35 +522,20 @@ fn sqlite_batch_10_cycles() {
 // suite.  It is somewhat slower than the library-mode tests (~5-15 s total)
 // but well within the accepted 2.5-minute budget.
 //
-// NOTE: because `cargo test` places the test binary in `target/<profile>/deps/`
-// while the server binary lives in `target/<profile>/`, we probe BOTH locations.
+// The real CLI (CARGO_BIN_EXE_snapstore-crash, in target/<profile>/) launches the
+// workload and its find_server_binary() looks beside its own executable, so the
+// server must exist in that directory; a copy elsewhere does not count.
 #[test]
 fn full_stack_five_cycles() {
-    // Ensure the server binary exists. We probe two locations:
-    //   1. Next to the current test exe (target/<profile>/deps/snapstore-server).
-    //   2. One directory up (target/<profile>/snapstore-server) — the normal
-    //      cargo output location for `cargo build -p snapstore-server`.
-    //
-    // If neither exists, we build it via `cargo build -p snapstore-server`.
-
-    let current_exe = std::env::current_exe().expect("current_exe");
-    let exe_dir = current_exe.parent().expect("parent of current_exe");
-
-    // Check next to test binary (deps/).
-    let candidate_deps = exe_dir.join("snapstore-server");
-    // Check sibling directory (target/<profile>/).
-    let candidate_profile = exe_dir.parent().map(|p| p.join("snapstore-server"));
-
-    let server_binary_present = candidate_deps.exists()
-        || candidate_profile
-            .as_ref()
-            .map(|p| p.exists())
-            .unwrap_or(false);
-
-    if !server_binary_present {
+    let cli = Path::new(env!("CARGO_BIN_EXE_snapstore-crash"));
+    let server = cli
+        .parent()
+        .expect("parent of snapstore-crash CLI")
+        .join("snapstore-server");
+    if !server.exists() {
         eprintln!(
-            "full_stack_five_cycles: snapstore-server binary not found; \
-             building with `cargo build -p snapstore-server` ..."
+            "full_stack_five_cycles: {} not found; building with `cargo build -p snapstore-server` ...",
+            server.display()
         );
         let status =
             std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -561,31 +546,11 @@ fn full_stack_five_cycles() {
                 .expect("failed to run cargo build");
         assert!(status.success(), "cargo build -p snapstore-server failed");
     }
-
-    // Now run via run_cycles which internally calls find_server_binary().
-    // find_server_binary() looks next to current_exe() at runtime.
-    // The test binary is in target/<profile>/deps/; the server is in
-    // target/<profile>/.  We need to make sure find_server_binary finds it.
-    //
-    // Since find_server_binary only looks at current_exe().parent(), which for
-    // the integration test is target/<profile>/deps/, we create a symlink (or
-    // copy) there if needed.
-    let server_in_deps = candidate_deps.clone();
-    if !server_in_deps.exists() {
-        // Try to symlink from the profile dir.
-        if let Some(ref profile_path) = candidate_profile {
-            if profile_path.exists() {
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(profile_path, &server_in_deps);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = std::fs::copy(profile_path, &server_in_deps);
-                }
-            }
-        }
-    }
+    assert!(
+        server.exists(),
+        "snapstore-server missing beside the CLI at {}",
+        server.display()
+    );
 
     // Run 5 cycles.
     let opts = RunOptions {
@@ -598,15 +563,10 @@ fn full_stack_five_cycles() {
     };
     let summary = run_cycles(&opts);
 
-    // If we got 0 cycles (binary still not found), treat as a skip (warn but pass).
-    if summary.total_cycles == 0 {
-        eprintln!(
-            "WARN: full_stack_five_cycles: server binary not found even after build attempt; \
-             skipping test"
-        );
-        return;
-    }
-
+    assert_eq!(
+        summary.total_cycles, 5,
+        "full-stack must run every requested cycle: {summary:?}"
+    );
     assert_eq!(
         summary.invariant_failures, 0,
         "full-stack invariant failures in 5 cycles: {summary:?}"
@@ -879,7 +839,7 @@ fn readiness_parent_death_stops_writer() {
     let dir = tempfile::TempDir::new().unwrap();
     let pid_file = dir.path().join("writer.pid");
     let supervisor=std::process::Command::new("/bin/sh")
-        .arg("-c").arg("\"$1\" child --dir \"$2\" --seed 77777 --scenario sqlite-batch --until-killed --parent-pid $$ --ops 1 & writer=$!; echo $writer > \"$3\"; wait $writer")
+        .arg("-c").arg("\"$1\" child --dir \"$2\" --seed 77777 --scenario sqlite-batch --until-killed --parent-pid $$ --ops 1 & writer=$!; echo $writer > \"$3.tmp\" && mv \"$3.tmp\" \"$3\"; wait $writer")
         .arg("supervisor").arg(env!("CARGO_BIN_EXE_snapstore-crash")).arg(dir.path()).arg(&pid_file)
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
     let mut supervisor = ProcessGuard(supervisor);

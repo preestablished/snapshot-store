@@ -477,7 +477,6 @@ fn run_one_cycle_with(
         }
         events(CycleEvent::DelayStarted);
         let delay_ms = kill_delay_ms(cycle_seed);
-        eprintln!("cycle_seed={cycle_seed} delay_ms={delay_ms}");
         std::thread::sleep(Duration::from_millis(delay_ms));
         let mut intentional_kill = false;
         match child
@@ -505,6 +504,10 @@ fn run_one_cycle_with(
         let _ = child.child.kill();
     }
     let reaped = child.wait();
+    eprintln!(
+        "cycle_seed={cycle_seed} delay_ms={}",
+        kill_delay_ms(cycle_seed)
+    );
     let stderr = fs::read(scratch.path().join("child.stderr")).unwrap_or_default();
     let evidence = |phase: &str| {
         let tail = &stderr[stderr.len().saturating_sub(4096)..];
@@ -1115,7 +1118,11 @@ fn verify_sqlite_batch(
         return Ok(());
     }
     let expected: HashSet<_> = (1..=BATCH_LEAVES).map(NodeId).collect();
-    if ready
+    // A durable acknowledgment proves setup finished even if READY_FILE was not
+    // yet published, so either one requires the exact fixture.
+    let acks = read_batch_acks(scratch);
+    let acknowledged = matches!(&acks, Ok(acks) if !acks.is_empty());
+    if (ready || acknowledged)
         && (rows.len() != expected.len() + 1
             || rows.iter().map(|r| r.node_id).collect::<HashSet<_>>()
                 != expected.iter().copied().chain([BATCH_ROOT]).collect())
@@ -1125,7 +1132,7 @@ fn verify_sqlite_batch(
             rows.len()
         ));
     }
-    let acks = match read_batch_acks(scratch) {
+    let acks = match acks {
         Ok(acks) => acks,
         Err(e) if !ready && e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("SQLite batch journal: {e}")),
@@ -1149,6 +1156,12 @@ fn verify_sqlite_batch(
         let ids: HashSet<_> = selected.iter().map(|r| r.node_id).collect();
         if ids != expected || matching != selected.len() {
             return Err(format!("SQLite batch atomicity violated for marker {} at updated_at {}: selected={} matching={} step={}", ack.marker, ack.updated_at, selected.len(), matching, ack.step));
+        }
+        if selected.iter().any(|r| r.visit_count != ack.step + 1) {
+            return Err(format!(
+                "SQLite batch visit count violated at updated_at {} step={}",
+                ack.updated_at, ack.step
+            ));
         }
     }
     let pristine = |r: &snapstore_meta::NodeRow| {
@@ -1319,6 +1332,38 @@ mod tests {
         recover_and_verify(dir.path(), 77777).unwrap();
     }
     #[test]
+    fn sqlite_batch_acked_without_ready_requires_root() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        sql(
+            dir.path(),
+            "PRAGMA foreign_keys=OFF; DELETE FROM nodes WHERE node_id=0",
+        );
+        rejects(dir.path(), &["SQLite fixture incomplete"]);
+    }
+
+    #[test]
+    fn sqlite_batch_acked_rollback_requires_complete_fixture() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        sql(
+            dir.path(),
+            "UPDATE nodes SET attrs=NULL, visit_count=0, updated_at=created_at WHERE node_id>0",
+        );
+        recover_and_verify(dir.path(), 77777).unwrap();
+        sql(dir.path(), "DELETE FROM nodes WHERE node_id=256");
+        rejects(dir.path(), &["SQLite fixture incomplete"]);
+    }
+
+    #[test]
+    fn sqlite_batch_acked_visit_count_corruption_is_detected() {
+        let dir = fixture();
+        batch(dir.path(), 256, 11, true);
+        sql(dir.path(), "UPDATE nodes SET visit_count=0 WHERE node_id>0");
+        rejects(dir.path(), &["SQLite batch visit count"]);
+    }
+
+    #[test]
     fn sqlite_batch_marker_corruption_is_detected() {
         let dir = fixture();
         batch(dir.path(), 256, 11, true);
@@ -1463,7 +1508,7 @@ mod tests {
                 "fake".into(),
                 control.as_os_str().to_owned(),
             ],
-            ready_timeout: Duration::from_millis(150),
+            ready_timeout: Duration::from_secs(5),
         }
     }
     #[cfg(unix)]
@@ -1502,7 +1547,10 @@ mod tests {
             ("printf 'batch_update\\t1@2\\t0' > \"$d/oracle.journal\"; touch \"$d/child.ready\"; exec sleep 30","no valid batch acknowledgments"),
         ] {
             let dir=tempfile::TempDir::new().unwrap();
-            let launcher=fake_launcher(dir.path(),body);
+            let mut launcher=fake_launcher(dir.path(),body);
+            if expected == "readiness timeout" {
+                launcher.ready_timeout = Duration::from_millis(150);
+            }
             let error=run_one_cycle(&launcher,15268172766211174335,1,crate::child::Scenario::SqliteBatch,None).err().unwrap();
             assert!(matches!(error,CycleError::ChildLifecycle(_)),"{error}");
             assert!(error.to_string().contains(expected),"{error}");
@@ -1513,7 +1561,8 @@ mod tests {
     #[test]
     fn readiness_lifecycle_error_aborts_continuous_run() {
         let dir = tempfile::TempDir::new().unwrap();
-        let launcher = fake_launcher(dir.path(), "exec sleep 30");
+        let mut launcher = fake_launcher(dir.path(), "exec sleep 30");
+        launcher.ready_timeout = Duration::from_millis(150);
         let opts = RunOptions {
             cycles: 10,
             matrix_passes: 1,

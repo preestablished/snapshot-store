@@ -133,7 +133,7 @@ fn prop_gc_safety_r1_completeness_and_read_r2() {
     }
 
     let retries = GC_READ_RETRIES.load(Ordering::Relaxed) - retries_before;
-    eprintln!("organic retry delta for this run: {retries}");
+    eprintln!("process retry delta during property run (includes concurrent tests): {retries}");
     // Always exercise the saved-location path on deep runs, independently of organic races.
     if cases >= 1000 {
         let evidence = deep_r2_coverage();
